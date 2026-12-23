@@ -8,10 +8,10 @@ HomeProxy is free and open source. [Čeština](README.cs.md) · [Website](https:
 
 | Platform | Download |
 |---|---|
-| Windows 10/11 (x64) | [HomeProxy-Setup-x64.exe](https://github.com/thetedotgg/homeproxy/releases/latest/download/HomeProxy-Setup-x64.exe) |
-| Ubuntu 22.04 or newer (amd64) | [HomeProxy-Ubuntu-amd64.tar.gz](https://github.com/thetedotgg/homeproxy/releases/latest/download/HomeProxy-Ubuntu-amd64.tar.gz) |
+| Windows 10/11 (x64) | [HomeProxy-Setup-x64.exe](https://github.com/qxp1X/homeproxy/releases/latest/download/HomeProxy-Setup-x64.exe) |
+| Ubuntu 22.04 or newer (amd64) | [HomeProxy-Ubuntu-amd64.tar.gz](https://github.com/qxp1X/homeproxy/releases/latest/download/HomeProxy-Ubuntu-amd64.tar.gz) |
 
-All files and SHA-256 checksums are on the [latest release](https://github.com/thetedotgg/homeproxy/releases/latest) page.
+All files and SHA-256 checksums are on the [latest release](https://github.com/qxp1X/homeproxy/releases/latest) page.
 
 **Windows:** run the installer. It is not code-signed yet, so SmartScreen may show *Windows protected your PC*; choose **More info → Run anyway** only if the file came from the release page above.
 

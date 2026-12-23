@@ -21,7 +21,7 @@ placeholder.donate.url = null;
 placeholder.license = { name: null, url: null };
 const ready = structuredClone(site);
 ready.donate.url = 'https://example.org/donate';
-ready.license = { name: 'MIT', url: 'https://github.com/thetedotgg/homeproxy/blob/main/LICENSE' };
+ready.license = { name: 'MIT', url: 'https://github.com/qxp1X/homeproxy/blob/main/LICENSE' };
 
 test('preview build renders both locales from one template with SEO links', async () => {
   const out = path.join(temp, 'preview');
@@ -40,6 +40,24 @@ test('preview build renders both locales from one template with SEO links', asyn
   assert.ok(report.firstViewTransfer.cs < 150 * 1024, 'first view budget');
   assert.equal(report.warnings.length, 2, 'donate + license placeholders are reported');
   assert.match(await readFile(path.join(out, 'sitemap.xml'), 'utf8'), /hreflang="cs"/);
+});
+
+test('header keeps one row: inline links for wide screens, the same links in a no-JS menu', async () => {
+  const out = path.join(temp, 'header');
+  await build({ root, out, log: quiet, site: placeholder });
+  for (const lang of ['cs', 'en']) {
+    const page = await readFile(path.join(out, lang, 'index.html'), 'utf8');
+    const inlineNav = /<nav class="site-nav"[^>]*>([\s\S]*?)<\/nav>/.exec(page)[1];
+    const menu = /<details class="nav-menu" data-menu>([\s\S]*?)<\/details>/.exec(page)[1];
+    const anchors = html => [...html.matchAll(/<a href="(#[a-z-]+)"/g)].map(m => m[1]);
+    assert.deepEqual(anchors(inlineNav), ['#screens', '#features', '#how', '#download', '#faq']);
+    assert.deepEqual(anchors(menu), anchors(inlineNav));
+    assert.match(menu, /<summary class="icon-link" aria-label="[^"]+">/);
+    assert.match(menu, new RegExp(`href="${site.repo}"`));
+    assert.match(page, /<section class="section audience" id="audience" aria-labelledby="audience-title">/);
+    assert.equal((page.match(/class="kicker"/g) || []).length, 5, 'kickers on audience, screens, features, how, download');
+    assert.ok(page.indexOf('class="hero-art"') < page.indexOf('class="hero-actions"'), 'diagram comes before the downloads on narrow screens');
+  }
 });
 
 test('production build refuses placeholders', async () => {
@@ -70,7 +88,7 @@ test('donate section can be switched off for production', async () => {
 test('extra donate buttons render only with a URL and for their locales', async () => {
   const more = structuredClone(ready);
   more.donate.more = [
-    { id: 'github-sponsors', url: 'https://github.com/sponsors/thetedotgg', label: { cs: 'GitHub Sponsors', en: 'GitHub Sponsors' }, locales: ['cs', 'en'] },
+    { id: 'github-sponsors', url: 'https://github.com/sponsors/qxp1X', label: { cs: 'GitHub Sponsors', en: 'GitHub Sponsors' }, locales: ['cs', 'en'] },
     { id: 'ko-fi', url: 'https://ko-fi.com/example', label: { cs: 'Ko-fi', en: 'Ko-fi' }, locales: ['en'] },
     { id: 'unset', url: null, label: { cs: 'UnsetButtonCs', en: 'UnsetButtonEn' } },
   ];
@@ -120,7 +138,7 @@ test('preview server language choice mirrors the nginx rules', () => {
 
 test('license label is localized in FAQ and footer, falling back to the SPDX name', async () => {
   const labelled = structuredClone(ready);
-  labelled.license = { name: 'GPL-3.0-or-later', url: 'https://github.com/thetedotgg/homeproxy/blob/main/LICENSE', label: { cs: 'GNU GPL 3.0 nebo novější', en: 'GNU GPL 3.0 or later' } };
+  labelled.license = { name: 'GPL-3.0-or-later', url: 'https://github.com/qxp1X/homeproxy/blob/main/LICENSE', label: { cs: 'GNU GPL 3.0 nebo novější', en: 'GNU GPL 3.0 or later' } };
   const out = path.join(temp, 'license');
   await build({ root, out, production: true, log: quiet, site: labelled });
   const cs = await readFile(path.join(out, 'cs', 'index.html'), 'utf8');

@@ -1,5 +1,5 @@
 export const PROJECT_WEBSITE = "homeproxy.thetasigma.io";
-export const PROJECT_SOURCE = "github.com/thetedotgg/homeproxy";
+export const PROJECT_SOURCE = "github.com/qxp1X/homeproxy";
 
 export interface AboutVersions {
   app: string;

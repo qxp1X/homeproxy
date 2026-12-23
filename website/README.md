@@ -21,6 +21,13 @@ Inter subset. Served by unprivileged nginx with a strict CSP.
 | `scripts/build.mjs` | Dependency-free build into `dist/` |
 | `nginx/` | Runtime config and security headers |
 
+Page order: hero → who it is for → screens → features → how it works → download → FAQ →
+support. The header is sticky and one row on every width: from 60rem the section links sit
+inline, below that the same links live in a `<details>` menu that works without JS (`site.js`
+closes it after a choice, an outside click, Escape or when focus leaves it, and underlines the
+section in view; without JS the menu stays open after a choice until it is tapped again).
+On narrow screens the hero shows the diagram between the lead and the download buttons.
+
 ## Commands
 
 Node 22+. The build itself needs no `npm install`.
@@ -104,4 +111,5 @@ Lighthouse 12.8 mobile (simulated slow 4G, 4× CPU): Performance 100, Accessibil
 SEO 92 → 100 when `connect-src` allows Lighthouse's own `robots.txt` fetch (the strict CSP
 blocks only that audit, not crawlers). Best Practices 79 locally because the test origin is
 plain HTTP/1.1; it is expected to rise behind Cloudflare HTTPS, not verified.
-First view (HTML + CSS + JS + fonts, gzip): ~46 kB Czech, ~41 kB English.
+First view (HTML + CSS + JS + fonts, gzip): ~46 kB Czech, ~41 kB English; after the
+2026-11-27 polish the build reports ~49 kB Czech and ~44 kB English (Lighthouse not re-run).

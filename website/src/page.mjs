@@ -45,33 +45,55 @@ ${other.map(code => html`<meta property="og:locale:alternate" content="${page.di
 </head>`;
 }
 
+// Wide screens show the links inline; narrow ones get the same links in a
+// <details> menu, so the header stays one row and works without JS.
 function header({ t, lang, site }) {
   const target = site.locales.find(code => code !== lang);
-  const links = ['screens', 'features', 'how', 'download', 'faq'];
+  const links = ['screens', 'features', 'how', 'download', 'faq'].map(id => html`<li><a href="#${id}">${t.nav[id]}</a></li>`);
   return html`<a class="skip-link" href="#main">${t.nav.skip}</a>
 <header class="site-header">
   <div class="wrap header-row">
     <a class="brand" href="/${lang}/" aria-label="${t.nav.home}">${brandMark()}<span>HomeProxy</span></a>
-    <nav class="site-nav" aria-label="${t.nav.label}">
-      <ul>${links.map(id => html`<li><a href="#${id}">${t.nav[id]}</a></li>`)}</ul>
+    <nav class="site-nav" aria-label="${t.nav.label}" data-spy>
+      <ul>${links}</ul>
     </nav>
     <div class="header-tools">
       <a class="lang-switch" href="/${target}/" hreflang="${target}" lang="${target}" data-lang="${target}" title="${t.nav.switchLabel}">${t.nav.switchText}</a>
-      <a class="icon-link" href="${safeHref(site.repo)}" aria-label="${t.nav.githubLabel}">${icon('github')}</a>
+      <a class="icon-link header-github" href="${safeHref(site.repo)}" aria-label="${t.nav.githubLabel}">${icon('github')}</a>
+      <details class="nav-menu" data-menu>
+        <summary class="icon-link" aria-label="${t.nav.menu}">${icon('menu', 'icon icon-open')}${icon('close', 'icon icon-close')}</summary>
+        <nav class="menu-panel" aria-label="${t.nav.label}" data-spy>
+          <ul>${links}<li><a href="${safeHref(site.repo)}" aria-label="${t.nav.githubLabel}">${icon('github')}<span>${t.nav.github}</span></a></li></ul>
+        </nav>
+      </details>
     </div>
   </div>
 </header>`;
 }
 
+/** Kicker, heading and lead shared by the content sections. */
+function sectionHead(id, s) {
+  return html`<div class="section-head">
+      ${s.kicker ? html`<p class="kicker">${s.kicker}</p>` : ''}
+      <h2 id="${id}-title">${s.title}</h2>
+      ${s.lead ? html`<p class="section-lead">${s.lead}</p>` : ''}
+    </div>`;
+}
+
+// Three grid children so narrow screens can show the diagram between the lead
+// and the download buttons, while wide screens keep it beside the copy.
 function hero({ t, site }) {
   const h = t.hero;
   return html`<section class="hero" aria-labelledby="hero-title">
   <div class="wrap hero-grid">
-    <div class="hero-copy">
+    <div class="hero-head">
       <p class="hero-eyebrow">${h.eyebrow}</p>
       <h1 id="hero-title" class="hero-claim">${h.title}</h1>
       <p class="hero-lead">${h.lead}</p>
-      <p class="cta-mobile">${h.mobileNote} <a href="#download">${h.mobileLink}</a></p>
+    </div>
+    <div class="hero-art">${diagram(h.diagram, h.diagramLabel)}</div>
+    <div class="hero-actions">
+      <p class="cta-mobile">${icon('computer')}<span>${h.mobileNote} <a href="#download">${h.mobileLink}</a></span></p>
       <div class="cta" role="group" aria-label="${h.ctaLabel}">
         <a class="btn btn-os btn-windows" href="${safeHref(site.downloads.windows.url)}" data-os-button="windows">${icon('windows')}<span>${h.windows}</span></a>
         <a class="btn btn-os btn-ubuntu" href="${safeHref(site.downloads.ubuntu.url)}" data-os-button="ubuntu">${icon('ubuntu')}<span>${h.ubuntu}</span></a>
@@ -79,7 +101,28 @@ function hero({ t, site }) {
       <p class="cta-note" data-note data-note-windows="${h.noteWindows}" data-note-ubuntu="${h.noteUbuntu}" data-note-linux="${h.noteLinux}" data-note-mac="${h.noteMac}">${h.noteDefault}</p>
       <p class="hero-source"><a href="${safeHref(site.repo)}">${icon('github')}<span>${h.source}</span></a></p>
     </div>
-    <div class="hero-art">${diagram(h.diagram, h.diagramLabel)}</div>
+  </div>
+</section>`;
+}
+
+function audience({ t }) {
+  const a = t.audience;
+  return html`<section class="section audience" id="audience" aria-labelledby="audience-title">
+  <div class="wrap">
+    ${sectionHead('audience', a)}
+    <ul class="audience-list">
+      ${a.items.map(item => html`<li class="audience-item tone-${item.tone}">
+        <span class="feature-icon">${icon(item.icon)}</span>
+        <div>
+          <h3>${item.title}</h3>
+          <p>${item.text}</p>
+        </div>
+      </li>`)}
+    </ul>
+    <div class="edge">
+      <h3 class="edge-title">${a.edgeTitle}</h3>
+      <ul class="edge-list">${a.edge.map(text => html`<li>${icon('check')}<span>${text}</span></li>`)}</ul>
+    </div>
   </div>
 </section>`;
 }
@@ -98,10 +141,7 @@ function screens({ t, lang, assets }) {
   const s = t.screens;
   return html`<section class="section screens" id="screens" aria-labelledby="screens-title">
   <div class="wrap">
-    <div class="section-head">
-      <h2 id="screens-title">${s.title}</h2>
-      <p>${s.lead}</p>
-    </div>
+    ${sectionHead('screens', s)}
   </div>
   <div class="gallery" data-gallery>
     <div class="wrap gallery-bar">
@@ -131,10 +171,7 @@ function features({ t }) {
   const f = t.features;
   return html`<section class="section features" id="features" aria-labelledby="features-title">
   <div class="wrap">
-    <div class="section-head">
-      <h2 id="features-title">${f.title}</h2>
-      <p>${f.lead}</p>
-    </div>
+    ${sectionHead('features', f)}
     <div class="feature-groups">
       ${f.groups.map((group, g) => html`<section class="feature-group" aria-labelledby="feature-group-${g + 1}">
         <h3 class="group-title" id="feature-group-${g + 1}">${group.title}</h3>
@@ -158,10 +195,7 @@ function how({ t }) {
   const h = t.how;
   return html`<section class="section how" id="how" aria-labelledby="how-title">
   <div class="wrap">
-    <div class="section-head">
-      <h2 id="how-title">${h.title}</h2>
-      <p>${h.lead}</p>
-    </div>
+    ${sectionHead('how', h)}
     <ol class="steps" role="list">
       ${h.steps.map(step => html`<li class="step">
         <span class="step-icon">${icon(step.icon)}</span>
@@ -183,7 +217,7 @@ function downloadCard(os, copy, download, t) {
           </div>
           <p class="dl-rec">${t.download.recommended}</p>
         </div>
-        <a class="btn btn-os btn-${os} btn-block" href="${safeHref(download.url)}" data-os-button="${os}">${icon('download')}<span>${copy.button}</span></a>
+        <a class="btn btn-os btn-${os} btn-block" href="${safeHref(download.url)}" data-os-button="${os}">${icon('download', 'icon icon-download')}<span>${copy.button}</span></a>
         <p class="dl-file">${download.file}</p>
         <ol class="dl-steps" aria-label="${t.download.stepsLabel}">
           ${copy.steps.map(step => html`<li>${inline(step)}</li>`)}
@@ -195,10 +229,7 @@ function download({ t, site }) {
   const d = t.download;
   return html`<section class="section download" id="download" aria-labelledby="download-title">
   <div class="wrap">
-    <div class="section-head">
-      <h2 id="download-title">${d.title}</h2>
-      <p>${d.lead}</p>
-    </div>
+    ${sectionHead('download', d)}
     <div class="dl-grid">
       ${downloadCard('windows', d.windows, site.downloads.windows, t)}
       ${downloadCard('ubuntu', d.ubuntu, site.downloads.ubuntu, t)}
@@ -236,9 +267,7 @@ function faq({ t, lang, site, state }) {
   };
   return html`<section class="section faq" id="faq" aria-labelledby="faq-title">
   <div class="wrap faq-grid">
-    <div class="section-head">
-      <h2 id="faq-title">${t.faq.title}</h2>
-    </div>
+    ${sectionHead('faq', t.faq)}
     <div class="faq-list">
       ${t.faq.items.map(item => html`<details class="faq-item" id="faq-${item.id}">
         <summary>${item.q}${icon('chevron', 'icon chevron')}</summary>
@@ -305,7 +334,7 @@ function footer({ t, lang, site }) {
 
 export function renderPage(ctx) {
   const { lang } = ctx;
-  const body = [hero(ctx), screens(ctx), features(ctx), how(ctx), download(ctx), faq(ctx), support(ctx)];
+  const body = [hero(ctx), audience(ctx), screens(ctx), features(ctx), how(ctx), download(ctx), faq(ctx), support(ctx)];
   return `<!doctype html>
 <html lang="${lang}">
 ${head(ctx)}

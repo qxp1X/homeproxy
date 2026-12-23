@@ -21,5 +21,5 @@ test("about copy exists in both languages and names the public project links", (
     assert.match(t("aboutVersionMismatch", { app: "1.2.8", service: "1.2.7" }), /1\.2\.8.*1\.2\.7/);
   }
   assert.equal(PROJECT_WEBSITE, "homeproxy.thetasigma.io");
-  assert.equal(PROJECT_SOURCE, "github.com/thetedotgg/homeproxy");
+  assert.equal(PROJECT_SOURCE, "github.com/qxp1X/homeproxy");
 });

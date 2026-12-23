@@ -43,11 +43,11 @@ bash scripts/package-release-assets.sh linux          # -> target/release-assets
 ## Veřejné repo / Public repository
 
 Vývoj, interní QA podklady a agentní instrukce zůstávají v soukromém
-`thetedotgg/homeproxy-private`. Veřejné `thetedotgg/homeproxy` dostává jen
+`qxp1X/homeproxy-private`. Veřejné `qxp1X/homeproxy` dostává jen
 proskenovaný export (`scripts/public-export-exclude.txt`). Po merge do soukromého `main`:
 
 ```sh
-git clone https://github.com/thetedotgg/homeproxy.git ~/.cache/homeproxy-public-clone   # jednou
+git clone https://github.com/qxp1X/homeproxy.git ~/.cache/homeproxy-public-clone   # jednou
 bash scripts/sync-public-repo.sh --deny-patterns <soubor mimo repo> ~/.cache/homeproxy-public-clone
 git -C ~/.cache/homeproxy-public-clone push origin main
 ```

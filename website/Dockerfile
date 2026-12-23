@@ -18,7 +18,7 @@ RUN if [ "$SITE_MODE" = "production" ]; then node scripts/build.mjs --production
 FROM nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de AS runtime
 ARG SOURCE_COMMIT=unreleased
 LABEL org.opencontainers.image.title="homeproxy-website" \
-      org.opencontainers.image.source="https://github.com/thetedotgg/homeproxy" \
+      org.opencontainers.image.source="https://github.com/qxp1X/homeproxy" \
       org.opencontainers.image.revision=$SOURCE_COMMIT
 COPY nginx/nginx.conf /etc/nginx/nginx.conf
 COPY nginx/security-headers.conf /etc/nginx/security-headers.conf

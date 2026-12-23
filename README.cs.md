@@ -8,10 +8,10 @@ HomeProxy je zdarma a s otevřeným zdrojovým kódem. [English](README.md) · [
 
 | Systém | Ke stažení |
 |---|---|
-| Windows 10/11 (x64) | [HomeProxy-Setup-x64.exe](https://github.com/thetedotgg/homeproxy/releases/latest/download/HomeProxy-Setup-x64.exe) |
-| Ubuntu 22.04 a novější (amd64) | [HomeProxy-Ubuntu-amd64.tar.gz](https://github.com/thetedotgg/homeproxy/releases/latest/download/HomeProxy-Ubuntu-amd64.tar.gz) |
+| Windows 10/11 (x64) | [HomeProxy-Setup-x64.exe](https://github.com/qxp1X/homeproxy/releases/latest/download/HomeProxy-Setup-x64.exe) |
+| Ubuntu 22.04 a novější (amd64) | [HomeProxy-Ubuntu-amd64.tar.gz](https://github.com/qxp1X/homeproxy/releases/latest/download/HomeProxy-Ubuntu-amd64.tar.gz) |
 
-Všechny soubory a kontrolní součty SHA-256 najdete u [posledního vydání](https://github.com/thetedotgg/homeproxy/releases/latest).
+Všechny soubory a kontrolní součty SHA-256 najdete u [posledního vydání](https://github.com/qxp1X/homeproxy/releases/latest).
 
 **Windows:** spusťte instalátor. Zatím není digitálně podepsaný, takže SmartScreen může ukázat *Systém Windows ochránil váš počítač*. Pokud jste soubor stáhli z odkazu výše, zvolte **Další informace → Přesto spustit**.
 

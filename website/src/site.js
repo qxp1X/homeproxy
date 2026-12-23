@@ -84,10 +84,36 @@
   }
 
   // 4. Pause the hero animation while it is off screen.
+  var io = 'IntersectionObserver' in window;
   var art = d.querySelector('[data-animate]');
-  if (art && 'IntersectionObserver' in window) {
+  if (art && io) {
     new IntersectionObserver(function (entries) {
       art.classList.toggle('is-paused', !entries[0].isIntersecting);
     }).observe(art);
+  }
+
+  // 5. Menu closes on a choice, outside click, Escape or focus leaving.
+  var menu = d.querySelector('[data-menu]');
+  if (menu) {
+    var shut = function (e) {
+      if (e.key ? e.key == 'Escape' : !menu.contains(e.relatedTarget || e.target) || e.type == 'click' && e.target.closest('a')) {
+        if (e.key && menu.contains(d.activeElement)) menu.firstElementChild.focus();
+        menu.open = false;
+      }
+    };
+    d.addEventListener('click', shut);
+    d.addEventListener('keydown', shut);
+    menu.addEventListener('focusout', shut);
+  }
+
+  // 6. Nav marks the section in view.
+  var spy = d.querySelectorAll('[data-spy] a[href^="#"]');
+  if (io) {
+    var watch = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        for (var i = 0; i < spy.length; i++) if (spy[i].hash == '#' + entry.target.id) spy[i].classList.toggle('is-current', entry.isIntersecting);
+      });
+    }, { rootMargin: '-45% 0px -54%' });
+    for (var j = 0; j < spy.length; j++) watch.observe(d.querySelector(spy[j].hash));
   }
 })();

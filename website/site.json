@@ -2,28 +2,28 @@
   "siteUrl": "https://homeproxy.thetasigma.io",
   "locales": ["cs", "en"],
   "defaultLocale": "en",
-  "repo": "https://github.com/thetedotgg/homeproxy",
-  "releases": "https://github.com/thetedotgg/homeproxy/releases/latest",
-  "issues": "https://github.com/thetedotgg/homeproxy/issues",
+  "repo": "https://github.com/qxp1X/homeproxy",
+  "releases": "https://github.com/qxp1X/homeproxy/releases/latest",
+  "issues": "https://github.com/qxp1X/homeproxy/issues",
   "downloads": {
     "windows": {
-      "url": "https://github.com/thetedotgg/homeproxy/releases/latest/download/HomeProxy-Setup-x64.exe",
+      "url": "https://github.com/qxp1X/homeproxy/releases/latest/download/HomeProxy-Setup-x64.exe",
       "file": "HomeProxy-Setup-x64.exe"
     },
     "ubuntu": {
-      "url": "https://github.com/thetedotgg/homeproxy/releases/latest/download/HomeProxy-Ubuntu-amd64.tar.gz",
+      "url": "https://github.com/qxp1X/homeproxy/releases/latest/download/HomeProxy-Ubuntu-amd64.tar.gz",
       "file": "HomeProxy-Ubuntu-amd64.tar.gz"
     }
   },
   "author": { "name": "Theta Sigma", "url": "https://thetasigma.io/" },
   "license": {
     "name": "GPL-3.0-or-later",
-    "url": "https://github.com/thetedotgg/homeproxy/blob/main/LICENSE",
+    "url": "https://github.com/qxp1X/homeproxy/blob/main/LICENSE",
     "label": { "cs": "GNU GPL 3.0 nebo novější", "en": "GNU GPL 3.0 or later" }
   },
   "donate": {
     "enabled": true,
-    "url": "https://github.com/sponsors/thetedotgg",
+    "url": "https://github.com/sponsors/qxp1X",
     "label": { "cs": "Podpořit přes GitHub Sponsors", "en": "Sponsor on GitHub" },
     "more": [
       { "id": "ko-fi", "url": null, "label": { "cs": "Ko-fi", "en": "Ko-fi" }, "locales": ["cs", "en"] }
