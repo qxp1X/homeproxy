@@ -274,6 +274,18 @@ fn encrypted_resolver(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn encrypted_dns_excludes_distrusted_emsign_root() {
+        let name = b"emSign ECC Root CA - G3";
+        assert!(!webpki_roots::TLS_SERVER_ROOTS.iter().any(|root| {
+            root.subject
+                .as_ref()
+                .windows(name.len())
+                .any(|part| part == name)
+        }));
+    }
+
     #[tokio::test]
     async fn dns_cold_warm_singleflight_and_errors_are_bounded() {
         let resolver = Resolver::default();

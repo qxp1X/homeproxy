@@ -2190,6 +2190,7 @@ async fn https_prefetch_without_port_is_offline_hit_through_connect_443_and_cach
         compression_preset: crate::CompressionPreset::Off,
         adblock_mode: AdblockMode::Off,
         https_mode: HttpsMode::Inspect,
+        https_device_scope: crate::HttpsDeviceScope::AllDevices,
         https_client_trust_acknowledged: true,
         https_inspect_hosts: vec!["cache.example".into()],
         ..Settings::default()

@@ -90,6 +90,12 @@ if [[ "${#embedded_apps[@]}" -ne 1 || -L "${embedded_apps[0]:-}" ]]; then
   exit 1
 fi
 embedded_app="${embedded_apps[0]}"
+for pair in LICENSE:LICENSE.txt NOTICE:NOTICE.txt THIRD-PARTY-LICENSES.txt:THIRD-PARTY-LICENSES.txt; do
+  if ! cmp -- "$repo_root/${pair%%:*}" "$extract_dir/${pair#*:}"; then
+    echo "The installer does not contain the current ${pair%%:*}" >&2
+    exit 1
+  fi
+done
 
 verify_tauri_nsis_payload() {
   local standalone="$1"

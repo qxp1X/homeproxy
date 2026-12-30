@@ -102,6 +102,9 @@ export interface SavingsSettings {
   httpsInspectionScope?: string;
   httpsClientTrustAcknowledged: boolean;
   httpsInspectHosts: readonly string[];
+  httpsDeviceScope?: string;
+  httpsInspectProfiles?: readonly string[];
+  httpsInspectThisComputer?: boolean;
 }
 
 export type SavingsStatusKey = "savingsStopped" | "savingsCacheOn" | "savingsCacheOff"
@@ -110,11 +113,13 @@ export type SavingsStatusKey = "savingsStopped" | "savingsCacheOn" | "savingsCac
 
 /**
  * Saved settings that actually route some HTTPS through inspection: inspect mode,
- * acknowledged client trust and a non-empty scope. Anything else is a raw tunnel.
+ * acknowledged client trust, a non-empty scope and at least one device. Anything else is a raw tunnel.
  */
 export function httpsInspectionActive(settings: SavingsSettings, supported = true): boolean {
   return supported && settings.httpsMode === "inspect" && settings.httpsClientTrustAcknowledged
-    && (settings.httpsInspectionScope === "allSupportedHosts" || settings.httpsInspectHosts.length > 0);
+    && (settings.httpsInspectionScope === "allSupportedHosts" || settings.httpsInspectHosts.length > 0)
+    && (settings.httpsDeviceScope !== "selectedDevices" || Boolean(settings.httpsInspectThisComputer)
+      || (settings.httpsInspectProfiles?.length ?? 0) > 0);
 }
 
 /** Use the daemon's saved settings, never a pending UI draft or inferred traffic. */

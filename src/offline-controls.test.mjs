@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {parseHostRules, parsePublicEndpoints, showInspectHostEditor, validateOfflineInputs} from "../target/ui-tests/offline-controls.js";
+import {parseHostRules, parsePolicyDomains, parsePublicEndpoints, showInspectHostEditor, validateOfflineInputs} from "../target/ui-tests/offline-controls.js";
+
+test("policy lists allow 256 unique domains while both HTTPS lists stop at 128", () => {
+  const hosts = Array.from({length: 257}, (_, i) => `host${i}.example`);
+  const list = count => hosts.slice(0, count).join("\n");
+  assert.deepEqual(parsePolicyDomains(list(256)), hosts.slice(0, 256));
+  assert.equal(parsePolicyDomains(list(257)), null);
+  assert.equal(parsePolicyDomains("one.example,ONE.example"), null);
+  for (const field of ["inspectHosts", "bypassHosts"]) {
+    const raw = { inspectHosts: "", bypassHosts: "", endpoints: "", staleHours: "24", [field]: list(128) };
+    assert.equal(validateOfflineInputs(raw, "tunnel", false).error, null);
+    raw[field] = list(129);
+    assert.equal(validateOfflineInputs(raw, "tunnel", false).error, "hosts");
+  }
+});
 
 test("host boundaries reject URL, ports, duplicates and broken wildcard labels", () => {
   assert.deepEqual(parseHostRules("Example.org\n*.cdn.example.org"), ["example.org", "*.cdn.example.org"]);

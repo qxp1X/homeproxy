@@ -17,9 +17,9 @@
   },
   "author": { "name": "Theta Sigma", "url": "https://thetasigma.io/" },
   "license": {
-    "name": "GPL-3.0-or-later",
+    "name": "Apache-2.0",
     "url": "https://github.com/qxp1X/homeproxy/blob/main/LICENSE",
-    "label": { "cs": "GNU GPL 3.0 nebo novější", "en": "GNU GPL 3.0 or later" }
+    "label": { "cs": "Apache 2.0", "en": "Apache License 2.0" }
   },
   "donate": {
     "enabled": true,

@@ -6,7 +6,7 @@
 use std::sync::{Arc, OnceLock};
 
 use homeproxy_core::{
-    AppSnapshot, CertificateFormat, Engine, FilterFeed, OfflinePreparationRequest,
+    AppSnapshot, CertificateFormat, Engine, EngineError, FilterFeed, OfflinePreparationRequest,
     OfflinePreparationStatus, Settings, StatsSnapshot,
 };
 use tauri::{
@@ -20,6 +20,23 @@ const APP_STATE_INITIALIZING: &str = "APP_STATE_INITIALIZING";
 #[derive(Default)]
 struct AppState {
     engine: OnceLock<Arc<Engine>>,
+}
+
+fn draft_error(error: EngineError) -> String {
+    match error {
+        EngineError::DraftConflict => {
+            "HOMEPROXY_SERVICE:conflict:Reload settings before saving.".into()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Stable code shared with the Linux service, so the UI does not depend on core wording.
+fn stop_error(error: EngineError) -> String {
+    match error {
+        EngineError::StopPersistence(_) => format!("HOMEPROXY_SERVICE:stop_persistence:{error}"),
+        other => other.to_string(),
+    }
 }
 
 impl AppState {
@@ -122,30 +139,31 @@ async fn export_usage_history(
 async fn import_filter_feed(
     name: String,
     content: String,
-    #[allow(unused_variables)] expected_revision: Option<String>,
+    expected_revision: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AppSnapshot, String> {
     let feed = FilterFeed::parse(&name, &content).map_err(|error| error.to_string())?;
     let engine = state.engine()?;
     engine
-        .import_filter_feed(feed)
+        .edit_draft(
+            expected_revision.as_deref(),
+            engine.import_filter_feed(feed),
+        )
         .await
-        .map_err(|error| error.to_string())?;
-    Ok(engine.snapshot().await)
+        .map_err(draft_error)
 }
 
 #[tauri::command]
 async fn remove_filter_feed(
     id: String,
-    #[allow(unused_variables)] expected_revision: Option<String>,
+    expected_revision: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AppSnapshot, String> {
     let engine = state.engine()?;
     engine
-        .remove_filter_feed(&id)
+        .edit_draft(expected_revision.as_deref(), engine.remove_filter_feed(&id))
         .await
-        .map_err(|error| error.to_string())?;
-    Ok(engine.snapshot().await)
+        .map_err(draft_error)
 }
 
 #[tauri::command]
@@ -154,25 +172,25 @@ async fn set_running(running: bool, state: State<'_, AppState>) -> Result<AppSna
     if running {
         engine.start().await.map_err(|error| error.to_string())?;
     } else {
-        engine.stop().await.map_err(|error| error.to_string())?;
+        engine.stop().await.map_err(stop_error)?;
     }
     Ok(engine.snapshot().await)
 }
 
-// `expected_revision` is the Linux service's optimistic-concurrency token; the embedded
-// engine is the only writer, so it is accepted and ignored.
 #[tauri::command]
 async fn apply_settings(
     settings: Settings,
-    #[allow(unused_variables)] expected_revision: Option<String>,
+    expected_revision: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AppSnapshot, String> {
     let engine = state.engine()?;
     engine
-        .apply_settings(settings)
+        .edit_draft(
+            expected_revision.as_deref(),
+            engine.apply_settings(settings),
+        )
         .await
-        .map_err(|error| error.to_string())?;
-    Ok(engine.snapshot().await)
+        .map_err(draft_error)
 }
 
 #[tauri::command]
@@ -180,36 +198,57 @@ async fn configure_lan_and_start(
     settings: Settings,
     listen_ip: String,
     cache_enabled: bool,
-    #[allow(unused_variables)] expected_revision: Option<String>,
+    expected_revision: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AppSnapshot, String> {
     let engine = state.engine()?;
     engine
-        .configure_lan_and_start(settings, listen_ip, cache_enabled)
+        .edit_draft(
+            expected_revision.as_deref(),
+            engine.configure_lan_and_start(settings, listen_ip, cache_enabled),
+        )
         .await
-        .map_err(|error| error.to_string())?;
-    Ok(engine.snapshot().await)
+        .map_err(draft_error)
 }
 
 #[tauri::command]
-async fn rotate_proxy_password(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+async fn rotate_proxy_password(
+    expected_revision: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<AppSnapshot, String> {
     let engine = state.engine()?;
     engine
-        .rotate_proxy_password()
+        .edit_draft(expected_revision.as_deref(), engine.rotate_proxy_password())
         .await
-        .map_err(|error| error.to_string())?;
-    Ok(engine.snapshot().await)
+        .map_err(draft_error)
 }
 
 #[tauri::command]
 async fn set_device_allowed(
     ip: String,
     allowed: bool,
+    expected_revision: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AppSnapshot, String> {
     let engine = state.engine()?;
     engine
-        .set_device_allowed(ip, allowed)
+        .edit_draft(
+            expected_revision.as_deref(),
+            engine.set_device_allowed(ip, allowed),
+        )
+        .await
+        .map_err(draft_error)
+}
+
+#[tauri::command]
+async fn set_device_inspection(
+    device: String,
+    inspect: bool,
+    state: State<'_, AppState>,
+) -> Result<AppSnapshot, String> {
+    let engine = state.engine()?;
+    engine
+        .set_device_inspection(&device, inspect)
         .await
         .map_err(|error| error.to_string())?;
     Ok(engine.snapshot().await)
@@ -265,13 +304,21 @@ async fn release_offline_pin(
 
 #[tauri::command]
 async fn clear_activity(state: State<'_, AppState>) -> Result<(), String> {
-    state.engine()?.clear_activity();
+    let engine = state.engine()?;
+    engine
+        .ensure_settings_ready()
+        .map_err(|error| error.to_string())?;
+    engine.clear_activity();
     Ok(())
 }
 
 #[tauri::command]
 async fn reset_transfer_stats(state: State<'_, AppState>) -> Result<StatsSnapshot, String> {
-    Ok(state.engine()?.reset_transfer_stats())
+    let engine = state.engine()?;
+    engine
+        .ensure_settings_ready()
+        .map_err(|error| error.to_string())?;
+    Ok(engine.reset_transfer_stats())
 }
 
 fn restore_window(app: &tauri::AppHandle) {
@@ -416,6 +463,7 @@ pub fn run() {
             configure_lan_and_start,
             rotate_proxy_password,
             set_device_allowed,
+            set_device_inspection,
             clear_cache,
             prepare_offline,
             cancel_offline_preparation,
@@ -465,6 +513,35 @@ mod tests {
             engine.shutdown().await;
         });
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unsaved_stop_has_the_same_code_as_the_linux_service() {
+        let root =
+            std::env::temp_dir().join(format!("homeproxy-embedded-stop-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        tauri::async_runtime::block_on(async {
+            let engine =
+                homeproxy_core::Engine::new_headless(root.join("config"), root.join("cache"))
+                    .unwrap();
+            // An atomic save cannot replace a directory.
+            let path = root.join("config/settings.json");
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let error = super::stop_error(engine.stop().await.unwrap_err());
+            assert_eq!(
+                error,
+                format!(
+                    "HOMEPROXY_SERVICE:stop_persistence:{}",
+                    homeproxy_core::STOP_PERSISTENCE_MESSAGE
+                )
+            );
+            engine.shutdown().await;
+        });
+        std::fs::remove_dir_all(root).unwrap();
+        let other = homeproxy_core::EngineError::InspectionUnsupported;
+        assert!(!super::stop_error(other).starts_with("HOMEPROXY_SERVICE:"));
     }
 
     #[test]

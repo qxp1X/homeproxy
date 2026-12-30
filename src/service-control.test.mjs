@@ -7,7 +7,7 @@ const body = source.split("async function toggleService(): Promise<void> {")[1].
 
 test("Stop skips draft validation and never force-resets pending edits", async () => {
   const calls = []; let forced;
-  const run = new Function("invoke", "syncFromSnapshot", `let snapshot = {running:true};let busy=false;let draft={proxyPort:0};const runBusy=fn=>fn();const applyDirtyDraft=()=>{throw Error('must not validate Stop');};return async()=>{${body}};`)(async (command, args) => { calls.push({command,args}); return {running:false}; }, (_snapshot, force) => { forced=force; });
+  const run = new Function("invoke", "syncFromSnapshot", `let snapshot = {running:true};let busy=false,stopNeedsRefresh=false;let draft={proxyPort:0};const runBusy=fn=>fn();const applyDirtyDraft=()=>{throw Error('must not validate Stop');};return async()=>{${body}};`)(async (command, args) => { calls.push({command,args}); return {running:false}; }, (_snapshot, force) => { forced=force; });
   await run();
   assert.deepEqual(calls,[{command:"set_running",args:{running:false}}]);
   assert.notEqual(forced,true);

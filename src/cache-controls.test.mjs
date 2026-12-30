@@ -115,15 +115,18 @@ function await_i18n() {
 }
 
 const main = await readFile(new URL("./main.ts", import.meta.url), "utf8");
+const validation = main.split("function validateAndApplyDraft(): boolean {")[1].split("\n}\n")[0];
 
 // Runs the real applyDirtyDraft source with fake inputs to prove invalid cache text never reaches apply_settings.
-function applyHarness(rawInputs) {
+function applyHarness(rawInputs, latest = null) {
   const body = main.split("async function applyDirtyDraft(): Promise<boolean> {")[1].split("\n}\n")[0].replaceAll("invoke<AppSnapshot>", "invoke");
   const calls = [];
   const payloads = [];
   const notices = [];
-  const factory = new Function("validateCacheInputs", "rawInputs", "calls", "notices", "payloads", `
-    let draft = { cacheLimitGib: 8 }, dirty = true, draftRevision = "r1", snapshot = null;
+  const factory = new Function("validateCacheInputs", "rawInputs", "calls", "notices", "payloads", "latest", `
+    let draft = { cacheLimitGib: 8 }, dirty = true, guideDirty = false, draftRevision = "r1", snapshot = latest;
+    const appliedRefreshFailed = false, rotationNeedsRefresh = false, editGeneration = 1;
+    function validateAndApplyDraft() { ${validation} }
     const hasInvalidDeviceLimits = () => false;
     const validateServicePorts = () => null;
     const servicePortErrorMessage = () => "port";
@@ -141,7 +144,7 @@ function applyHarness(rawInputs) {
     const applyRoutingDraft = () => {};
     return async () => { ${body} };
   `);
-  return { run: factory(validateCacheInputs, rawInputs, calls, notices, payloads), calls, notices, payloads };
+  return { run: factory(validateCacheInputs, rawInputs, calls, notices, payloads, latest), calls, notices, payloads };
 }
 
 test("applyDirtyDraft blocks saving invalid, empty, decimal and cross-field cache input", async () => {
@@ -166,7 +169,9 @@ test("guided prepare explains invalid cache input and never reaches the daemon",
     .replaceAll("invoke<AppSnapshot>", "invoke").replace("(ip): ip is string", "(ip)");
   const notices = [], calls = [];
   const run = new Function("notices", "calls", `
-    const snapshot={},draft={},busy=false,guideSelectedIp="192.168.1.20";
+    const snapshot={},draft={},busy=false,appliedRefreshFailed=false,rotationNeedsRefresh=false,stopNeedsRefresh=false,guideSelectedIp="192.168.1.20",draftRevision=undefined;
+    const hasInvalidDeviceLimits=()=>false;
+    function validateAndApplyDraft() { ${validation} }
     const currentCacheValidation=()=>({ok:false});
     const showNotice=m=>notices.push(m),cacheErrorText=()=>"invalid-cache";
     const invoke=async()=>calls.push("invoke");
@@ -180,11 +185,21 @@ test("guided prepare explains invalid cache input and never reaches the daemon",
 test("dirty draft survives a periodic snapshot without resetting visible cache input", () => {
   const body=main.split("function syncFromSnapshot(next: AppSnapshot, forceDraft = false): void {")[1].split("\n}\n")[0];
   const run=new Function(`let dirty=true,draft={cacheLimitGib:20},snapshot=null,cacheInputsNeedReset=false,draftRevision="old";
+    let stopNeedsRefresh=false, pendingAccessRevision=null, rotationNeedsRefresh=false, accessBarrier=null;
     const syncGuideSelection=()=>{},render=()=>{},inspectionSupported=()=>false;
     return (next,forceDraft=false)=>{${body};return {draft,cacheInputsNeedReset,draftRevision,dirty};};`)();
   assert.deepEqual(run({settings:{cacheLimitGib:8},revision:"new"}),{
     draft:{cacheLimitGib:20},cacheInputsNeedReset:false,draftRevision:"old",dirty:true,
   });
+});
+
+test("recheck recovery refuses to save a draft from an earlier revision", async () => {
+  const harness = applyHarness({ ...defaults, cacheLimitGib: "20" }, { revision: "restored" });
+  assert.equal(await harness.run(), false);
+  assert.deepEqual(harness.calls, []);
+  assert.deepEqual(harness.notices, ["serviceConflict"]);
+  const discard = main.split('byId("discard-settings").addEventListener')[1].split("saveButton.addEventListener")[0];
+  assert.match(discard, /const latest = await invoke<AppSnapshot>\("get_snapshot"\)/);
 });
 
 test("the save button is gated on cache validity", () => {

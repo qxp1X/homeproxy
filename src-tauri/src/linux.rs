@@ -39,15 +39,37 @@ async fn mutate(command: Command) -> Result<Value, String> {
 /// The command was applied, so a failed follow-up snapshot must not look like a
 /// failed mutation: a blind retry could repeat or clobber the change.
 async fn mutate_at(socket: &Path, command: Command) -> Result<Value, String> {
-    request_at(socket, command).await?;
-    request_at(socket, Command::DesktopSnapshot)
+    let applied = request_at(socket, command).await?;
+    let refreshed = request_at(socket, Command::DesktopSnapshot)
         .await
-        .map_err(|error| {
-            let detail = error
-                .strip_prefix(&format!("{SERVICE_ERROR_PREFIX}:"))
-                .unwrap_or(&error);
-            service_error(ControlError::new("applied_refresh_failed", detail))
+        .map_err(|_| applied_refresh_error(&applied))?;
+    verified_snapshot(&applied, refreshed)
+}
+
+// Only the write receipt can identify a later poll as our own configuration.
+// Never pass a snapshot, credentials or arbitrary daemon error text to the UI here.
+fn applied_refresh_error(applied: &Value) -> String {
+    let revision = applied["revision"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != "recovery" && s.len() <= 128)
+        .filter(|s| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_'))
         })
+        .unwrap_or_default();
+    service_error(ControlError::new(
+        "applied_refresh_failed",
+        format!("revision={revision}"),
+    ))
+}
+
+// A pending guide choice must not inherit another client's revision between the two calls.
+fn verified_snapshot(applied: &Value, refreshed: Value) -> Result<Value, String> {
+    let revision = applied["revision"].as_str().filter(|s| !s.is_empty());
+    if revision.is_none() || revision != refreshed["revision"].as_str() {
+        return Err(applied_refresh_error(applied));
+    }
+    Ok(refreshed)
 }
 
 fn require_revision(expected_revision: Option<String>) -> Result<String, String> {
@@ -174,13 +196,30 @@ async fn configure_lan_and_start(
 }
 
 #[tauri::command]
-async fn rotate_proxy_password() -> Result<Value, String> {
-    mutate(Command::RotatePassword).await
+async fn rotate_proxy_password(expected_revision: Option<String>) -> Result<Value, String> {
+    mutate(Command::RotatePasswordIfCurrent {
+        expected_revision: require_revision(expected_revision)?,
+    })
+    .await
 }
 
 #[tauri::command]
-async fn set_device_allowed(ip: String, allowed: bool) -> Result<Value, String> {
-    mutate(Command::SetDeviceAllowed { ip, allowed }).await
+async fn set_device_allowed(
+    ip: String,
+    allowed: bool,
+    expected_revision: Option<String>,
+) -> Result<Value, String> {
+    mutate(Command::SetDeviceAllowedIfCurrent {
+        ip,
+        allowed,
+        expected_revision: require_revision(expected_revision)?,
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_device_inspection(device: String, inspect: bool) -> Result<Value, String> {
+    mutate(Command::SetDeviceInspection { device, inspect }).await
 }
 
 #[tauri::command]
@@ -319,6 +358,7 @@ pub fn run() {
             configure_lan_and_start,
             rotate_proxy_password,
             set_device_allowed,
+            set_device_inspection,
             clear_cache,
             prepare_offline,
             cancel_offline_preparation,
@@ -350,6 +390,32 @@ mod tests {
     }
 
     #[test]
+    fn a_follow_up_snapshot_must_match_the_applied_revision() {
+        let applied = serde_json::json!({"revision": "instance:2"});
+        let current = serde_json::json!({"revision": "instance:2", "settings": {}});
+        assert_eq!(
+            verified_snapshot(&applied, current.clone()).unwrap(),
+            current
+        );
+        for revision in ["instance:3", "restarted:0", "recovery", ""] {
+            let next = serde_json::json!({"revision": revision});
+            let error = verified_snapshot(&applied, next).unwrap_err();
+            assert_eq!(
+                error,
+                "HOMEPROXY_SERVICE:applied_refresh_failed:revision=instance:2"
+            );
+        }
+        assert!(verified_snapshot(&Value::Null, Value::Null).is_err());
+        for invalid in ["", "recovery", "bad\nrevision"] {
+            let receipt = serde_json::json!({"revision": invalid});
+            assert_eq!(
+                applied_refresh_error(&receipt),
+                "HOMEPROXY_SERVICE:applied_refresh_failed:revision="
+            );
+        }
+    }
+
+    #[test]
     fn mutations_without_a_revision_never_reach_the_service() {
         for missing in [None, Some(String::new())] {
             let error = require_revision(missing).unwrap_err();
@@ -358,11 +424,32 @@ mod tests {
         assert_eq!(require_revision(Some("a:1".into())).unwrap(), "a:1");
     }
 
+    /// Socket paths are limited to about 107 bytes, which a long TMPDIR can exceed.
+    fn private_test_dir() -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = Path::new("/tmp").join(format!(
+            "homeproxy-desktop-test-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
     #[test]
     fn a_missing_socket_reports_unavailable_without_starting_anything() {
-        let socket = std::env::temp_dir().join("homeproxy-desktop-test-missing/control.sock");
+        let dir = private_test_dir();
+        let socket = dir.join("control.sock");
         let error = tauri::async_runtime::block_on(request_at(&socket, Command::DesktopSnapshot))
             .unwrap_err();
+        std::fs::remove_dir(&dir).unwrap();
         assert!(
             error.starts_with("HOMEPROXY_SERVICE:unavailable:"),
             "{error}"
@@ -372,21 +459,11 @@ mod tests {
     #[test]
     fn an_applied_mutation_whose_snapshot_fails_is_not_reported_as_a_plain_failure() {
         use std::io::{Read, Write};
-        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
         use homeproxy_control::{Response, VERSION};
 
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "homeproxy-desktop-test-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = private_test_dir();
         let socket = dir.join("control.sock");
         let listener = UnixListener::bind(&socket).unwrap();
 
@@ -401,7 +478,7 @@ mod tests {
                 let request: Value = serde_json::from_slice(&request).unwrap();
                 methods.push(request["command"]["method"].as_str().unwrap().to_string());
                 let result = if index == 0 {
-                    Ok(serde_json::json!({}))
+                    Ok(serde_json::json!({"revision":"instance:2"}))
                 } else {
                     Err(ControlError::new("timeout", "snapshot timed out"))
                 };
@@ -422,9 +499,9 @@ mod tests {
         let methods = server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert!(
-            error.starts_with("HOMEPROXY_SERVICE:applied_refresh_failed:"),
-            "{error}"
+        assert_eq!(
+            error,
+            "HOMEPROXY_SERVICE:applied_refresh_failed:revision=instance:2"
         );
         assert_eq!(methods.len(), 2);
         assert_ne!(methods[0], methods[1]);

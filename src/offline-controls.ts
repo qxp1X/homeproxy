@@ -11,6 +11,10 @@ export interface OfflineSettings {
   httpsInspectHosts: string[];
   httpsBypassHosts: string[];
   httpsClientTrustAcknowledged: boolean;
+  /** Absent in services without device selection. */
+  httpsDeviceScope?: "selectedDevices" | "allDevices";
+  httpsInspectProfiles?: string[];
+  httpsInspectThisComputer?: boolean;
   cacheMode: "online" | "offline";
   offlineMaxStaleHours: number;
   publicCacheEndpoints: PublicCacheEndpoint[];
@@ -31,8 +35,16 @@ export function showInspectHostEditor(scope: HttpsInspectionScope, raw: string, 
 }
 
 export function parseHostRules(raw: string): string[] | null {
+  return parseDomains(raw, 128);
+}
+
+export function parsePolicyDomains(raw: string): string[] | null {
+  return parseDomains(raw, 256);
+}
+
+function parseDomains(raw: string, limit: number): string[] | null {
   const values = raw.split(/[\s,]+/).filter(Boolean).map((host) => host.toLowerCase());
-  if (values.length > 128 || new Set(values).size !== values.length) return null;
+  if (values.length > limit || new Set(values).size !== values.length) return null;
   return values.every((value) => validHost(value.startsWith("*.") ? value.slice(2) : value)) ? values : null;
 }
 

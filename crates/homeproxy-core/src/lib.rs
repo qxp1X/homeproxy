@@ -5,6 +5,7 @@ mod diagnostics;
 mod dns;
 mod filter;
 mod filter_feeds;
+mod https_devices;
 mod https_policy;
 mod image_transform;
 mod lan_dns;
@@ -22,12 +23,13 @@ use tokio_util::sync::CancellationToken;
 
 pub use config::{
     available_lan_addresses, AdblockMode, CacheMode, CompressionPreset, DeviceLimit, DnsMode,
-    HttpsInspectionScope, HttpsMode, LanAddress, PublicCacheEndpoint, Settings, UpstreamProxy,
-    DEFAULT_PROXY_PORT, DEFAULT_SOCKS5_PORT,
+    HttpsDeviceScope, HttpsInspectionScope, HttpsMode, LanAddress, PublicCacheEndpoint, Settings,
+    UpstreamProxy, DEFAULT_PROXY_PORT, DEFAULT_SOCKS5_PORT, MAX_SETTINGS_BYTES,
 };
 use config::{ConfigError, SettingsStore};
 pub use diagnostics::Diagnostics;
 pub use filter_feeds::{FilterFeed, FilterFeedError, MAX_FILTER_FILE_BYTES};
+pub use https_devices::{DeviceChoice, HttpsDeviceStatus};
 pub use policy::{DeviceProfile, ScheduleAction, ScheduleWindow};
 use proxy::{start_proxy, ProxyHandle};
 use serde::Serialize;
@@ -113,13 +115,17 @@ pub struct Engine {
     stats: Arc<Stats>,
     diagnostics: Arc<Diagnostics>,
     tls_inspection: TlsInspection,
+    embedded_writes: Mutex<()>,
     state: Mutex<EngineState>,
 }
 
 struct EngineState {
+    settings_generation: u64,
     generation: u64,
     runtime_started_at: Option<u64>,
     settings: Settings,
+    // Stop closed the listeners, but the file still says enabled. Maintenance retries it.
+    stop_unsaved: bool,
     proxy: Option<ProxyHandle>,
     last_error: Option<String>,
     listener_error: Option<ListenerBindFailure>,
@@ -197,6 +203,20 @@ fn inspection_capability(headless: bool, install_system_trust: bool) -> bool {
     }
 }
 
+/// Lets the settings file follow decisions about devices, which are stored separately.
+fn connect_device_decisions(
+    store: &mut SettingsStore,
+    tls_inspection: &TlsInspection,
+    settings: &Settings,
+) {
+    let devices = tls_inspection.devices();
+    store.report_missing_decisions(devices);
+    store.follow_device_exceptions(devices.exceptions());
+    if store.save_for_older_versions(settings).is_err() {
+        eprintln!("HomeProxy could not prepare settings for a return to an older version");
+    }
+}
+
 fn install_tls_root_once<E>(
     ready: &mut bool,
     install: impl FnOnce() -> Result<(), E>,
@@ -207,6 +227,18 @@ fn install_tls_root_once<E>(
     install()?;
     *ready = true;
     Ok(())
+}
+
+/// Inspecting only other devices must not add a root certificate to this computer.
+fn trust_inspected_computer<E>(
+    settings: &Settings,
+    ready: &mut bool,
+    install: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    if !https_devices::needs_local_trust(settings) {
+        return Ok(());
+    }
+    install_tls_root_once(ready, install)
 }
 
 impl Engine {
@@ -230,11 +262,14 @@ impl Engine {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut directory_builder, 0o700);
         directory_builder.create(&config_directory)?;
-        let settings_store = SettingsStore::new(config_directory.join("settings.json"));
-        let settings = settings_store.load_or_create()?;
+        let (mut settings_store, settings) = SettingsStore::open_for_engine(
+            config_directory.join("settings.json"),
+            HEADLESS_INSPECTION_CAPABILITY,
+        );
         // Keep control/repair available while malformed saved limits leave the proxy stopped.
-        let cache_error = settings
-            .validate_cache_controls()
+        let cache_error = settings_store
+            .ensure_ready()
+            .and_then(|_| settings.validate_cache_controls())
             .err()
             .map(|error| error.to_string());
         let cache = CacheStore::new_with_recovery(
@@ -258,9 +293,13 @@ impl Engine {
                 (settings.https_mode == HttpsMode::Inspect && !HEADLESS_INSPECTION_CAPABILITY)
                     .then(|| EngineError::InspectionUnsupported.to_string())
             });
+        let tls_inspection = TlsInspection::lazy(config_directory.join(AUTHORITY_RECORD_FILE));
+        connect_device_decisions(&mut settings_store, &tls_inspection, &settings);
         let history_path = config_directory.join("usage-history.json");
         let stats = Arc::new(Stats::default());
-        stats.configure_history(history_path.clone(), &settings)?;
+        if settings_store.ensure_ready().is_ok() {
+            stats.configure_history(history_path.clone(), &settings)?;
+        }
         Ok(Self {
             maintenance_cancellation: CancellationToken::new(),
             install_system_trust: false,
@@ -277,11 +316,14 @@ impl Engine {
                 &settings,
             ),
             stats,
-            tls_inspection: TlsInspection::lazy(config_directory.join(AUTHORITY_RECORD_FILE)),
+            tls_inspection,
+            embedded_writes: Mutex::new(()),
             state: Mutex::new(EngineState {
+                settings_generation: 0,
                 generation: 0,
                 runtime_started_at: None,
                 settings,
+                stop_unsaved: false,
                 proxy: None,
                 last_error,
                 listener_error: None,
@@ -321,11 +363,14 @@ impl Engine {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut directory_builder, 0o700);
         directory_builder.create(&config_directory)?;
-        let settings_store = SettingsStore::new(config_directory.join("settings.json"));
-        let settings = settings_store.load_or_create()?;
+        let (mut settings_store, settings) = SettingsStore::open_for_engine(
+            config_directory.join("settings.json"),
+            inspection_capability(false, install_system_trust),
+        );
         // Keep control/repair available while malformed saved limits leave the proxy stopped.
-        let cache_error = settings
-            .validate_cache_controls()
+        let cache_error = settings_store
+            .ensure_ready()
+            .and_then(|_| settings.validate_cache_controls())
             .err()
             .map(|error| error.to_string());
         let cache = CacheStore::new_with_recovery(
@@ -347,6 +392,7 @@ impl Engine {
                 .map(|error| error.to_string())
         });
         let tls_inspection = TlsInspection::lazy(config_directory.join(AUTHORITY_RECORD_FILE));
+        connect_device_decisions(&mut settings_store, &tls_inspection, &settings);
         let activation_error =
             if configuration_error.is_none() && settings.https_mode == HttpsMode::Inspect {
                 if inspection_capability(false, install_system_trust) {
@@ -360,26 +406,25 @@ impl Engine {
             } else {
                 None
             };
+        let mut tls_inspection_ready = false;
         let trust_result = if configuration_error.is_none()
             && activation_error.is_none()
             && install_system_trust
-            && settings.https_mode == HttpsMode::Inspect
         {
-            tls_inspection.install_current_user_root()
+            trust_inspected_computer(&settings, &mut tls_inspection_ready, || {
+                tls_inspection.install_current_user_root()
+            })
         } else {
             Ok(())
         };
-        let tls_inspection_ready = configuration_error.is_none()
-            && activation_error.is_none()
-            && install_system_trust
-            && settings.https_mode == HttpsMode::Inspect
-            && trust_result.is_ok();
         let last_error = configuration_error
             .or(activation_error)
             .or_else(|| trust_result.err().map(|error| error.to_string()));
         let history_path = config_directory.join("usage-history.json");
         let stats = Arc::new(Stats::default());
-        stats.configure_history(history_path.clone(), &settings)?;
+        if settings_store.ensure_ready().is_ok() {
+            stats.configure_history(history_path.clone(), &settings)?;
+        }
         Ok(Self {
             maintenance_cancellation: CancellationToken::new(),
             install_system_trust,
@@ -397,10 +442,13 @@ impl Engine {
             ),
             stats,
             tls_inspection,
+            embedded_writes: Mutex::new(()),
             state: Mutex::new(EngineState {
+                settings_generation: 0,
                 generation: 0,
                 runtime_started_at: None,
                 settings,
+                stop_unsaved: false,
                 proxy: None,
                 last_error,
                 listener_error: None,
@@ -417,13 +465,55 @@ impl Engine {
         &self,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), EngineError> {
+        if let Some(token) = cancellation {
+            if self.ensure_settings_ready().is_err() {
+                let mut state = self.state.lock().await;
+                if token.is_cancelled() {
+                    return Ok(());
+                }
+                match self.settings_store.retry_read() {
+                    Ok(Some(settings)) => {
+                        self.stats
+                            .configure_history(self.history_path.clone(), &settings)?;
+                        self.cache.configure_limits(
+                            settings.cache_limit_bytes(),
+                            settings.cache_max_object_bytes(),
+                        );
+                        self.settings_store
+                            .report_missing_decisions(self.tls_inspection.devices());
+                        let mut state = RuntimePublication::new(state, &self.diagnostics);
+                        state.settings = settings;
+                        state.last_error = None;
+                        self.settings_store.finish_recovery();
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        state.last_error = Some(error.to_string());
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+        self.ensure_settings_ready()?;
         let _ = self.cache.maintain().await;
         let state = self.state.lock().await;
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Ok(());
         }
+        let mut state = state;
+        if cancellation.is_some() && state.stop_unsaved {
+            // Never leave a confirmed Stop to be undone by the next launch.
+            self.settings_store.save(&state.settings)?;
+            state.stop_unsaved = false;
+            if state.last_error.as_deref() == Some(STOP_PERSISTENCE_MESSAGE) {
+                state.last_error = None;
+            }
+        }
         // Explicit start_saved(None) preserves the existing runtime restore API.
         // Background retry supplies its token and checks it above under this lock.
+        if cancellation.is_some() {
+            let _ = self.save_device_decisions(&state.settings);
+        }
         if self.diagnostics.suspended()
             || !state.settings.enabled
             || state.proxy.as_ref().is_some_and(ProxyHandle::is_running)
@@ -438,8 +528,8 @@ impl Engine {
             return Err(error);
         }
         // Only a valid saved Inspect profile (acknowledgement, allowlist) loads the authority.
-        let https_mode = state.settings.https_mode;
-        self.ensure_tls_inspection_ready(&mut state, https_mode)?;
+        let settings = state.settings.clone();
+        self.ensure_tls_inspection_ready(&mut state, &settings)?;
         match start_proxy(
             state.settings.clone(),
             self.cache.clone(),
@@ -464,15 +554,20 @@ impl Engine {
     }
 
     pub async fn start(&self) -> Result<(), EngineError> {
-        let mut state = RuntimePublication::new(self.state.lock().await, &self.diagnostics);
+        self.ensure_settings_ready()?;
+        let state = self.state.lock().await;
         if state.proxy.as_ref().is_some_and(ProxyHandle::is_running) {
             self.diagnostics.clear_suspension();
             return Ok(());
         }
+        let mut updated = state.settings.clone();
+        updated.enabled = true;
+        let bytes = self.settings_store.encode(&updated)?;
+        let mut state = RuntimePublication::new(state, &self.diagnostics);
         let available = available_lan_addresses();
         state.settings.validate(&available)?;
-        let https_mode = state.settings.https_mode;
-        self.ensure_tls_inspection_ready(&mut state, https_mode)?;
+        let settings = state.settings.clone();
+        self.ensure_tls_inspection_ready(&mut state, &settings)?;
         let handle = match start_proxy(
             state.settings.clone(),
             self.cache.clone(),
@@ -489,9 +584,7 @@ impl Engine {
                 return Err(error);
             }
         };
-        let mut updated = state.settings.clone();
-        updated.enabled = true;
-        if let Err(error) = self.settings_store.save(&updated) {
+        if let Err(error) = self.settings_store.save_encoded(&updated, &bytes) {
             handle.stop().await;
             let error = EngineError::from(error);
             state.last_error = Some(error.to_string());
@@ -502,6 +595,7 @@ impl Engine {
             updated.cache_max_object_bytes(),
         );
         state.settings = updated;
+        state.stop_unsaved = false;
         state.proxy = Some(handle);
         state.last_error = None;
         state.listener_error = None;
@@ -510,6 +604,7 @@ impl Engine {
     }
 
     pub async fn stop(&self) -> Result<(), EngineError> {
+        self.ensure_settings_ready()?;
         let mut state = RuntimePublication::new(self.state.lock().await, &self.diagnostics);
         let mut updated = state.settings.clone();
         updated.enabled = false;
@@ -524,41 +619,52 @@ impl Engine {
         state.listener_error = None;
         if let Err(error) = self.settings_store.save(&state.settings) {
             let error = EngineError::StopPersistence(error);
+            state.stop_unsaved = true;
             state.last_error = Some(error.to_string());
             return Err(error);
         }
+        state.stop_unsaved = false;
         state.last_error = None;
         drop(state);
-        self.checkpoint_history().await?;
+        // Stop is complete and saved. Usage history reports its own health.
+        if let Err(error) = self.checkpoint_history().await {
+            eprintln!("HomeProxy history checkpoint failed: {error}");
+        }
         Ok(())
     }
 
     pub async fn apply_settings(&self, mut settings: Settings) -> Result<(), EngineError> {
+        self.ensure_settings_ready()?;
         let available = available_lan_addresses();
-        let mut state = RuntimePublication::new(self.state.lock().await, &self.diagnostics);
+        let state = self.state.lock().await;
         settings.enabled = state.settings.enabled;
+        settings.prune_inspected_profiles();
         settings.validate(&available)?;
+        let bytes = self.settings_store.encode(&settings)?;
+        let mut state = RuntimePublication::new(state, &self.diagnostics);
         if self.headless {
             // A stopped headless profile also requires a prepared authority before saving Inspect.
-            self.ensure_tls_inspection_ready(&mut state, settings.https_mode)?;
+            self.ensure_tls_inspection_ready(&mut state, &settings)?;
         }
         let previous = state.settings.clone();
         let mut cache_only = previous.clone();
         cache_only.cache_enabled = settings.cache_enabled;
         cache_only.automatic_recovery = settings.automatic_recovery;
         if cache_only == settings {
-            self.settings_store.save(&settings)?;
+            self.settings_store.save_encoded(&settings, &bytes)?;
+            state.settings_generation = state.settings_generation.wrapping_add(1);
             if let Some(handle) = &state.proxy {
                 handle.set_cache_enabled(settings.cache_enabled);
             }
             state.settings = settings;
+            state.stop_unsaved = false;
             state.last_error = None;
             self.diagnostics.clear_suspension();
             return Ok(());
         }
         let currently_running = state.proxy.as_ref().is_some_and(ProxyHandle::is_running);
         if currently_running {
-            self.ensure_tls_inspection_ready(&mut state, settings.https_mode)?;
+            self.ensure_tls_inspection_ready(&mut state, &settings)?;
         }
         let previous_handle = state.proxy.take();
         let was_running = previous_handle
@@ -600,7 +706,7 @@ impl Engine {
             None
         };
 
-        if let Err(error) = self.settings_store.save(&settings) {
+        if let Err(error) = self.settings_store.save_encoded(&settings, &bytes) {
             if let Some(handle) = next_handle {
                 handle.stop().await;
             }
@@ -609,18 +715,24 @@ impl Engine {
                 .await;
             return Err(error);
         }
+        state.settings_generation = state.settings_generation.wrapping_add(1);
         self.stats.commit_history_settings(&settings);
         self.cache.configure_limits(
             settings.cache_limit_bytes(),
             settings.cache_max_object_bytes(),
         );
-        // Failures remain visible in the cache overview and retry at the next access.
-        let _ = self.cache.maintain().await;
+        self.tls_inspection
+            .devices()
+            .selection_changed(&state.settings, &settings);
         state.settings = settings;
+        let _ = self.save_device_decisions(&state.settings);
+        state.stop_unsaved = false;
         state.proxy = next_handle;
         state.last_error = None;
         state.listener_error = None;
         self.diagnostics.clear_suspension();
+        // Publish the committed settings before the first cancellable operation.
+        let _ = self.cache.maintain().await;
         Ok(())
     }
 
@@ -630,8 +742,9 @@ impl Engine {
         listen_ip: String,
         cache_enabled: bool,
     ) -> Result<(), EngineError> {
+        self.ensure_settings_ready()?;
         let available = available_lan_addresses();
-        let mut state = RuntimePublication::new(self.state.lock().await, &self.diagnostics);
+        let state = self.state.lock().await;
         let previous = state.settings.clone();
         settings.enabled = true;
         settings.lan_enabled = true;
@@ -640,8 +753,11 @@ impl Engine {
             settings.listen_ips = vec![listen_ip];
         }
         settings.cache_enabled = cache_enabled;
+        settings.prune_inspected_profiles();
         settings.validate(&available)?;
-        self.ensure_tls_inspection_ready(&mut state, settings.https_mode)?;
+        let bytes = self.settings_store.encode(&settings)?;
+        let mut state = RuntimePublication::new(state, &self.diagnostics);
+        self.ensure_tls_inspection_ready(&mut state, &settings)?;
 
         let previous_handle = state.proxy.take();
         let was_running = previous_handle
@@ -674,7 +790,7 @@ impl Engine {
             }
         };
 
-        if let Err(error) = self.settings_store.save(&settings) {
+        if let Err(error) = self.settings_store.save_encoded(&settings, &bytes) {
             next_handle.stop().await;
             let error = self
                 .restore_previous_after_failure(&mut state, previous, was_running, error.into())
@@ -682,18 +798,24 @@ impl Engine {
             return Err(error);
         }
 
+        state.settings_generation = state.settings_generation.wrapping_add(1);
         self.stats.commit_history_settings(&settings);
 
         self.cache.configure_limits(
             settings.cache_limit_bytes(),
             settings.cache_max_object_bytes(),
         );
-        let _ = self.cache.maintain().await;
+        self.tls_inspection
+            .devices()
+            .selection_changed(&state.settings, &settings);
         state.settings = settings;
+        let _ = self.save_device_decisions(&state.settings);
+        state.stop_unsaved = false;
         state.proxy = Some(next_handle);
         state.last_error = None;
         state.listener_error = None;
         self.diagnostics.clear_suspension();
+        let _ = self.cache.maintain().await;
         Ok(())
     }
 
@@ -727,6 +849,10 @@ impl Engine {
             .stats
             .configure_history(self.history_path.clone(), &restored_history_settings)
         {
+            // A failed refund leaves quota admission closed until the next checkpoint.
+            // That checkpoint must not revive the rejected candidate's policy.
+            self.stats
+                .commit_history_settings(&restored_history_settings);
             let error = EngineError::Transition {
                 primary: primary.to_string(),
                 rollback: rollback.to_string(),
@@ -769,12 +895,14 @@ impl Engine {
     }
 
     pub async fn rotate_proxy_password(&self) -> Result<(), EngineError> {
+        self.ensure_settings_ready()?;
         let mut settings = self.state.lock().await.settings.clone();
         settings.proxy_password = Settings::default().proxy_password;
         self.apply_settings(settings).await
     }
 
     pub async fn set_device_allowed(&self, ip: String, allowed: bool) -> Result<(), EngineError> {
+        self.ensure_settings_ready()?;
         let ip = ip
             .parse::<Ipv4Addr>()
             .map_err(|_| ConfigError::Invalid("Adresa zařízení není platná IPv4."))?;
@@ -801,10 +929,64 @@ impl Engine {
         self.apply_settings(settings).await
     }
 
+    /// The owner's choice for one device, effective immediately and without a restart.
+    pub async fn set_device_inspection(
+        &self,
+        device: &str,
+        inspect: bool,
+    ) -> Result<(), EngineError> {
+        self.ensure_settings_ready()?;
+        let state = self.state.lock().await;
+        if device == https_devices::UNDECIDED_DEVICES && inspect {
+            self.tls_inspection.devices().confirm_undecided()?;
+            // Until this succeeds, an older version only keeps more devices in the tunnel.
+            let _ = self.save_device_decisions(&state.settings);
+            return Ok(());
+        }
+        let device = https_devices::DeviceKey::parse(device)
+            .filter(|device| match device {
+                https_devices::DeviceKey::Profile(id) => {
+                    state.settings.device_profiles.iter().any(|p| p.id == *id)
+                }
+                _ => true,
+            })
+            .ok_or(ConfigError::Invalid(
+                "Zařízení pro kontrolu HTTPS nebylo nalezeno.",
+            ))?;
+        if inspect
+            && (state.settings.https_mode == HttpsMode::Tunnel
+                || !https_devices::device_is_selected(&state.settings, &device))
+        {
+            return Err(ConfigError::Invalid(
+                "Zařízení není vybrané pro kontrolu HTTPS. Nejdřív ho vyberte v Nastavení u režimu HTTPS.",
+            )
+            .into());
+        }
+        let devices = self.tls_inspection.devices();
+        if inspect {
+            devices.choose(&device, true)?;
+            let _ = self.save_device_decisions(&state.settings);
+            return Ok(());
+        }
+        match devices.choose(&device, false) {
+            Err(error @ ConfigError::Invalid(_)) => Err(error.into()),
+            saved => saved
+                .and_then(|()| self.save_device_decisions(&state.settings))
+                .map_err(EngineError::DeviceDecisionUnsaved),
+        }
+    }
+
+    /// Repeated by maintenance: a decision already applies while it waits for the disk.
+    fn save_device_decisions(&self, settings: &Settings) -> Result<(), ConfigError> {
+        self.tls_inspection.devices().save_pending()?;
+        self.settings_store.save_for_older_versions(settings)
+    }
+
     pub async fn prepare_offline(
         &self,
         request: OfflinePreparationRequest,
     ) -> Result<String, EngineError> {
+        self.ensure_settings_ready()?;
         let state = self.state.lock().await;
         let handle = state
             .proxy
@@ -820,10 +1002,12 @@ impl Engine {
     }
 
     pub async fn cancel_offline_preparation(&self, id: &str) -> Result<(), EngineError> {
+        self.ensure_settings_ready()?;
         Ok(self.offline_preparation.cancel(id).await?)
     }
 
     pub async fn release_offline_pin(&self, key: &str) -> Result<(), EngineError> {
+        self.ensure_settings_ready()?;
         self.cache.unpin(key).await?;
         Ok(())
     }
@@ -833,6 +1017,7 @@ impl Engine {
     }
 
     pub async fn clear_cache(&self) -> Result<(), EngineError> {
+        self.ensure_settings_ready()?;
         let _state = self.state.lock().await;
         self.offline_preparation.clear().await?;
         self.cache.clear().await?;
@@ -861,6 +1046,9 @@ impl Engine {
             }
         }
         let mut snapshot = AppSnapshot {
+            // Capture the draft token under the same lock as its settings. Recovery
+            // can complete while the asynchronous cache summary is being collected.
+            revision: self.draft_revision(&state),
             running,
             settings: state.settings.clone(),
             stats: self.stats.snapshot(),
@@ -875,9 +1063,17 @@ impl Engine {
                 .or_else(|| state.proxy.as_ref().and_then(ProxyHandle::runtime_error)),
             listener_error: state.listener_error.clone(),
             tls_inspection_ready: state.settings.https_mode == HttpsMode::Inspect
-                && state.tls_inspection_ready,
+                && (state.tls_inspection_ready
+                    || (self.install_system_trust
+                        && !https_devices::needs_local_trust(&state.settings)
+                        && self.tls_inspection.is_active())),
+            https_devices: self.tls_inspection.devices().statuses(),
+            // Inspection of everyone does not depend on the lost choice.
+            https_device_selection_lost: state.settings.https_mode == HttpsMode::Tunnel
+                && self.settings_store.device_selection_lost(),
             https_authority: self.https_authority_status(&state, running),
             quota_statuses: self.stats.quota_statuses(),
+            settings_backup_stale: self.settings_store.backup_stale(),
         };
         drop(state);
         snapshot.cache = self.cache.usage().await;
@@ -920,6 +1116,7 @@ impl Engine {
     }
 
     pub async fn import_filter_feed(&self, feed: FilterFeed) -> Result<(), EngineError> {
+        self.ensure_settings_ready()?;
         let mut settings = self.snapshot().await.settings;
         if let Some(existing) = settings
             .filter_feeds
@@ -934,6 +1131,7 @@ impl Engine {
     }
 
     pub async fn remove_filter_feed(&self, id: &str) -> Result<(), EngineError> {
+        self.ensure_settings_ready()?;
         let mut settings = self.snapshot().await.settings;
         let before = settings.filter_feeds.len();
         settings.filter_feeds.retain(|feed| feed.id != id);
@@ -952,6 +1150,10 @@ impl Engine {
     }
 
     pub async fn checkpoint_history(&self) -> Result<(), EngineError> {
+        if self.settings_store.ensure_ready().is_err() {
+            // Do not apply fallback retention to the owner's history.
+            return Ok(());
+        }
         let stats = self.stats.clone();
         tokio::task::spawn_blocking(move || stats.checkpoint_history())
             .await
@@ -1009,6 +1211,7 @@ impl Engine {
     /// Explicitly creates (or validates) the private authority. It neither switches settings
     /// to Inspect, nor installs or claims trust anywhere.
     pub async fn prepare_https_authority(&self) -> Result<HttpsAuthorityStatus, EngineError> {
+        self.ensure_settings_ready()?;
         let state = self.state.lock().await;
         if !self.https_inspection_capability() {
             return Err(EngineError::InspectionUnsupported);
@@ -1036,7 +1239,10 @@ impl Engine {
             prepared: authority.prepared,
             loaded: authority.active,
             inspection_enabled,
-            inspection_active: running && inspection_enabled && authority.active,
+            inspection_active: running
+                && inspection_enabled
+                && authority.active
+                && https_devices::any_device_selected(&state.settings),
             client_trust_declared: state.settings.https_client_trust_acknowledged,
             local_trust_installed: self.install_system_trust
                 && !self.headless
@@ -1049,9 +1255,9 @@ impl Engine {
     fn ensure_tls_inspection_ready(
         &self,
         state: &mut EngineState,
-        mode: HttpsMode,
+        settings: &Settings,
     ) -> Result<(), EngineError> {
-        if mode == HttpsMode::Tunnel {
+        if settings.https_mode == HttpsMode::Tunnel {
             return Ok(());
         }
         if !self.https_inspection_capability() {
@@ -1074,7 +1280,7 @@ impl Engine {
         if !self.install_system_trust {
             return Ok(());
         }
-        match install_tls_root_once(&mut state.tls_inspection_ready, || {
+        match trust_inspected_computer(settings, &mut state.tls_inspection_ready, || {
             self.tls_inspection.install_current_user_root()
         }) {
             Ok(()) => Ok(()),
@@ -1085,6 +1291,40 @@ impl Engine {
                 Err(error)
             }
         }
+    }
+
+    /// The status snapshot can contain inert placeholders after a failed settings load.
+    pub fn ensure_settings_ready(&self) -> Result<(), EngineError> {
+        self.settings_store
+            .ensure_ready()
+            .map_err(EngineError::from)
+    }
+
+    fn draft_revision(&self, state: &EngineState) -> Option<String> {
+        self.settings_store
+            .draft_revision()
+            .map(|instance| format!("{instance}:{}", state.settings_generation))
+    }
+
+    async fn matches_draft_revision(&self, expected: Option<&str>) -> bool {
+        let state = self.state.lock().await;
+        expected.is_some() && self.draft_revision(&state).as_deref() == expected
+    }
+
+    /// Serialize every embedded editor command from validation through its reply.
+    /// The write future is first polled after the check. Stop can still run independently.
+    pub async fn edit_draft(
+        &self,
+        expected: Option<&str>,
+        write: impl std::future::Future<Output = Result<(), EngineError>>,
+    ) -> Result<AppSnapshot, EngineError> {
+        let _writer = self.embedded_writes.lock().await;
+        self.ensure_settings_ready()?;
+        if !self.matches_draft_revision(expected).await {
+            return Err(EngineError::DraftConflict);
+        }
+        write.await?;
+        Ok(self.snapshot().await)
     }
 
     pub fn settings_path(&self) -> &std::path::Path {
@@ -1099,6 +1339,8 @@ impl Engine {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub running: bool,
     pub settings: Settings,
     pub stats: StatsSnapshot,
@@ -1110,8 +1352,14 @@ pub struct AppSnapshot {
     pub last_error: Option<String>,
     pub listener_error: Option<ListenerBindFailure>,
     pub tls_inspection_ready: bool,
+    /// Devices HomeProxy moved to the tunnel or the owner decided about.
+    pub https_devices: Vec<HttpsDeviceStatus>,
+    /// The saved choice of inspected devices could not be read; they use tunnels.
+    pub https_device_selection_lost: bool,
     pub https_authority: HttpsAuthorityStatus,
     pub quota_statuses: Vec<QuotaStatus>,
+    /// The last-good copy exists but still holds older settings, possibly revoked access.
+    pub settings_backup_stale: bool,
 }
 
 pub fn summarize_usage_history(report: Option<HistoryReport>, limit: usize) -> serde_json::Value {
@@ -1159,8 +1407,13 @@ pub fn summarize_usage_history(report: Option<HistoryReport>, limit: usize) -> s
         "totals":{"uploadBytes":upload,"downloadBytes":download,"savedBytes":saved,"requests":requests,"quotaDebtBytes":quota_debt_bytes}})
 }
 
+/// Clients match this text in `last_error` to localize it.
+pub const STOP_PERSISTENCE_MESSAGE: &str = "Proxy je zastavená, ale vypnutý stav se nepodařilo uložit. Při příštím spuštění aplikace se může znovu zapnout.";
+
 #[derive(Debug, Error)]
 pub enum EngineError {
+    #[error("Settings changed before saving.")]
+    DraftConflict,
     #[error("{0}")]
     OfflinePreparation(#[from] OfflinePreparationError),
     #[error("Historie provozu není dostupná: {0}")]
@@ -1169,8 +1422,12 @@ pub enum EngineError {
     Config(#[from] ConfigError),
     #[error("{0}")]
     Proxy(#[from] proxy::ProxyError),
-    #[error("Proxy je zastavená, ale vypnutý stav se nepodařilo uložit. Při příštím spuštění aplikace se může znovu zapnout.")]
+    #[error("{}", STOP_PERSISTENCE_MESSAGE)]
     StopPersistence(#[source] ConfigError),
+    #[error(
+        "Zařízení už používá tunel, ale rozhodnutí se zatím nepodařilo uložit. HomeProxy to zkusí znovu."
+    )]
+    DeviceDecisionUnsaved(#[source] ConfigError),
     #[error(
         "HTTPS Inspect není v této instalaci HomeProxy podporován. Přepněte režim HTTPS na Tunnel."
     )]
@@ -1188,10 +1445,12 @@ impl EngineError {
     pub fn listener_bind_failure(&self) -> Option<ListenerBindFailure> {
         match self {
             Self::Proxy(error) => error.listener_bind_failure(),
-            Self::History(_)
+            Self::DraftConflict
+            | Self::History(_)
             | Self::OfflinePreparation(_)
             | Self::Config(_)
             | Self::StopPersistence(_)
+            | Self::DeviceDecisionUnsaved(_)
             | Self::InspectionUnsupported
             | Self::Cache(_)
             | Self::Tls(_)
@@ -1211,6 +1470,516 @@ mod engine_tests {
     };
 
     #[tokio::test]
+    async fn concurrent_embedded_drafts_cannot_restore_revoked_access_in_either_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = private_config(root.path());
+        let engine = Engine::construct(dir.clone(), root.path().join("cache"), false).unwrap();
+        let local = available_lan_addresses();
+        let peer = (1..=254)
+            .map(|n| Ipv4Addr::new(192, 168, 50, n))
+            .find(|ip| !local.iter().any(|address| address.ip == *ip))
+            .unwrap();
+        for rotate in [true, false] {
+            let before = engine.snapshot().await;
+            let expected = before.revision.as_deref();
+            let mut stale = before.settings.clone();
+            stale.cache_enabled = !stale.cache_enabled;
+            let change = engine.edit_draft(expected, async {
+                // Give the stale submit a turn after validation but before persistence.
+                tokio::task::yield_now().await;
+                if rotate {
+                    engine.rotate_proxy_password().await
+                } else {
+                    engine.set_device_allowed(peer.to_string(), false).await
+                }
+            });
+            let submit = engine.edit_draft(expected, engine.apply_settings(stale));
+            let (changed, rejected) = tokio::join!(biased; change, submit);
+            let changed = changed.unwrap();
+            assert!(matches!(rejected, Err(EngineError::DraftConflict)));
+            assert_ne!(before.revision, changed.revision);
+            assert_eq!(
+                before.settings.cache_enabled,
+                changed.settings.cache_enabled
+            );
+            if rotate {
+                assert!(changed.settings.proxy_password != before.settings.proxy_password);
+            } else {
+                assert!(changed.settings.denied_client_ips.contains(&peer));
+                assert!(changed.settings.proxy_password == before.settings.proxy_password);
+            }
+            let guide =
+                engine.configure_lan_and_start(before.settings.clone(), peer.to_string(), true);
+            assert!(matches!(
+                engine.edit_draft(expected, guide).await,
+                Err(EngineError::DraftConflict)
+            ));
+            let current = engine.snapshot().await;
+            assert_eq!(current.revision, changed.revision);
+            assert!(current.settings == changed.settings);
+            for name in ["settings.json", "settings.last-good.json"] {
+                let bytes = std::fs::read(dir.join(name)).unwrap();
+                assert!(without_device_scope(&bytes) == changed.settings);
+            }
+        }
+    }
+
+    /// Replace a file with a directory, so an atomic save over it must fail.
+    fn block_file(path: &std::path::Path) -> PathBuf {
+        let saved = path.with_extension("blocked");
+        std::fs::rename(path, &saved).unwrap();
+        std::fs::create_dir(path).unwrap();
+        saved
+    }
+
+    fn unblock_file(path: &std::path::Path, saved: &std::path::Path) {
+        std::fs::remove_dir(path).unwrap();
+        std::fs::rename(saved, path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_access_write_keeps_the_revision_key_and_both_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = private_config(root.path());
+        let engine = Engine::construct(dir.clone(), root.path().join("cache"), false).unwrap();
+        use_unused_proxy_port(&engine).await;
+        for running in [false, true] {
+            if running {
+                engine.start().await.unwrap();
+            }
+            let before = engine.snapshot().await;
+            let expected = before.revision.as_deref();
+            let path = dir.join("settings.json");
+            let backup = std::fs::read(dir.join("settings.last-good.json")).unwrap();
+            let saved = block_file(&path);
+            let rotated = engine
+                .edit_draft(expected, engine.rotate_proxy_password())
+                .await;
+            assert!(matches!(rotated, Err(EngineError::Config(_))));
+            let denied = engine
+                .edit_draft(
+                    expected,
+                    engine.set_device_allowed("192.168.50.9".into(), false),
+                )
+                .await;
+            assert!(matches!(denied, Err(EngineError::Config(_))));
+            let after = engine.snapshot().await;
+            assert_eq!(after.revision, before.revision);
+            assert!(after.settings == before.settings);
+            assert_eq!(after.running, running);
+            assert!(std::fs::read(dir.join("settings.last-good.json")).unwrap() == backup);
+            unblock_file(&path, &saved);
+            // The unchanged revision still accepts one real rotation.
+            let changed = engine
+                .edit_draft(expected, engine.rotate_proxy_password())
+                .await
+                .unwrap();
+            assert!(changed.settings.proxy_password != before.settings.proxy_password);
+            assert_ne!(changed.revision, before.revision);
+        }
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn maintenance_saves_a_stop_that_could_not_be_written() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = private_config(root.path());
+        let engine = headless_engine(root.path());
+        use_unused_proxy_port(&engine).await;
+        engine.start().await.unwrap();
+        let path = dir.join("settings.json");
+        let saved = block_file(&path);
+        assert!(matches!(
+            engine.stop().await,
+            Err(EngineError::StopPersistence(_))
+        ));
+        let tick = CancellationToken::new();
+        assert!(engine.restore_saved(Some(&tick)).await.is_err());
+        let blocked = engine.snapshot().await;
+        assert!(!blocked.running);
+        assert_eq!(
+            blocked.last_error.as_deref(),
+            Some(STOP_PERSISTENCE_MESSAGE)
+        );
+        unblock_file(&path, &saved);
+        assert!(saved_settings(&engine).enabled);
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        engine.restore_saved(Some(&cancelled)).await.unwrap();
+        assert!(saved_settings(&engine).enabled);
+        engine.restore_saved(Some(&tick)).await.unwrap();
+        assert!(!saved_settings(&engine).enabled);
+        let after = engine.snapshot().await;
+        assert!(!after.running && after.last_error.is_none());
+        // A later Start is not undone by another tick.
+        engine.start().await.unwrap();
+        engine.restore_saved(Some(&tick)).await.unwrap();
+        assert!(saved_settings(&engine).enabled);
+        assert!(engine.snapshot().await.running);
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_saved_stop_succeeds_when_only_the_usage_history_fails() {
+        let root = tempfile::tempdir().unwrap();
+        private_config(root.path());
+        let engine = headless_engine(root.path());
+        use_unused_proxy_port(&engine).await;
+        engine.start().await.unwrap();
+        if engine.history_path.exists() {
+            block_file(&engine.history_path);
+        } else {
+            std::fs::create_dir(&engine.history_path).unwrap();
+        }
+        assert!(engine.checkpoint_history().await.is_err());
+        engine.stop().await.unwrap();
+        assert!(!saved_settings(&engine).enabled);
+        let after = engine.snapshot().await;
+        assert!(!after.running && after.last_error.is_none());
+        assert!(!engine.usage_history().unwrap().healthy);
+    }
+
+    /// Reads one settings file; the choice of devices is stored beside it.
+    fn without_device_scope(bytes: &[u8]) -> Settings {
+        Settings {
+            https_device_scope: Settings::default().https_device_scope,
+            ..serde_json::from_slice(bytes).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outdated_last_good_copy_is_reported_until_it_is_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = private_config(root.path());
+        let engine = headless_engine(root.path());
+        assert!(!engine.snapshot().await.settings_backup_stale);
+        let backup = dir.join("settings.last-good.json");
+        let saved = block_file(&backup);
+        engine.rotate_proxy_password().await.unwrap();
+        assert!(engine.snapshot().await.settings_backup_stale);
+        unblock_file(&backup, &saved);
+        engine.rotate_proxy_password().await.unwrap();
+        let after = engine.snapshot().await;
+        assert!(!after.settings_backup_stale);
+        assert!(without_device_scope(&std::fs::read(&backup).unwrap()) == after.settings);
+    }
+
+    #[test]
+    fn cancelling_a_save_during_cache_maintenance_still_publishes_it() {
+        let root = tempfile::tempdir().unwrap();
+        private_config(root.path());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let engine = headless_engine(root.path());
+            let before = engine.snapshot().await;
+            let mut settings = before.settings.clone();
+            // A new limit makes maintenance do real work after the commit.
+            settings.cache_limit_gib += 1;
+            // Occupy the only blocking thread, so maintenance cannot finish.
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || wait.recv());
+            {
+                let mut save = Box::pin(engine.apply_settings(settings));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(save.as_mut(), &mut context).is_pending());
+            }
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let after = engine.snapshot().await;
+            assert_ne!(after.revision, before.revision);
+            assert!(after.settings == saved_settings(&engine));
+            assert!(after.settings != before.settings);
+        });
+    }
+
+    #[tokio::test]
+    async fn guided_start_persists_the_corrected_quota_and_primary_in_both_files() {
+        let ip = Ipv4Addr::new(192, 168, 1, 3);
+        config::TEST_LAN_IP
+            .scope(ip, async {
+                let root = tempfile::tempdir().unwrap();
+                let dir = private_config(root.path());
+                let engine = headless_engine(root.path());
+                let mut settings = engine.snapshot().await.settings;
+                settings.proxy_port = unused_loopback_port().await;
+                settings.listen_ip = Some(ip.to_string());
+                settings.listen_ips = vec![ip.to_string()];
+                settings.device_profiles = vec![serde_json::from_value(serde_json::json!({
+                    "id":"tv", "name":"TV", "username":"television",
+                    "password":"x".repeat(24), "dailyQuotaMib":8
+                }))
+                .unwrap()];
+                engine.apply_settings(settings.clone()).await.unwrap();
+                settings.device_profiles[0].daily_quota_mib = 17;
+                engine
+                    .configure_lan_and_start(settings, ip.to_string(), true)
+                    .await
+                    .unwrap();
+                let active = engine.snapshot().await;
+                assert!(active.running);
+                for name in ["settings.json", "settings.last-good.json"] {
+                    let bytes = std::fs::read(dir.join(name)).unwrap();
+                    let saved = without_device_scope(&bytes);
+                    assert!(saved == active.settings);
+                    assert!(saved.enabled && saved.lan_enabled && saved.lan_auth_enabled);
+                    assert!(saved.cache_enabled);
+                    assert_eq!(saved.listen_ip.as_deref(), Some("192.168.1.3"));
+                    assert_eq!(saved.listen_ips, ["192.168.1.3"]);
+                    assert_eq!(saved.device_profiles[0].daily_quota_mib, 17);
+                }
+                engine.stop().await.unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn recheck_rejected_quota_increase_stays_rejected_after_history_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let config = private_config(root.path());
+        let path = config.join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let original = Settings {
+            device_profiles: vec![serde_json::from_value(serde_json::json!({
+                "id":"tv","name":"TV","username":"television","password":"fixture-password-16",
+                "dailyQuotaMib":8,"monthlyQuotaMib":0
+            }))
+            .unwrap()],
+            ..Default::default()
+        };
+        original.validate(&[]).unwrap();
+        store.save(&original).unwrap();
+        let engine = headless_engine(root.path());
+        let mut candidate = original.clone();
+        candidate.device_profiles[0].daily_quota_mib = 512;
+        // Both atomic replacements must fail: the targets are directories.
+        std::fs::rename(&path, config.join("saved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::create_dir(&engine.history_path).unwrap();
+        assert!(matches!(
+            engine.apply_settings(candidate).await,
+            Err(EngineError::Transition { .. })
+        ));
+        assert!(!engine.usage_history().unwrap().healthy);
+        std::fs::rename(&path, config.join("blocked-settings")).unwrap();
+        std::fs::rename(config.join("saved"), &path).unwrap();
+        std::fs::rename(&engine.history_path, config.join("blocked-history")).unwrap();
+        engine.checkpoint_history().await.unwrap();
+        assert!(engine.usage_history().unwrap().healthy);
+        assert!(store.load_or_create().unwrap() == original);
+        assert_eq!(engine.quota_statuses()[0].daily_quota_mib, 8);
+        let peer = "192.168.1.20".parse().unwrap();
+        let id = engine.stats.begin_activity(peer, peer);
+        engine
+            .stats
+            .bind_principal(id, peer, Some("television"))
+            .unwrap();
+        for _ in 0..8 {
+            engine
+                .stats
+                .reserve_transfer(id, peer, 1024 * 1024)
+                .unwrap()
+                .unwrap()
+                .settle(0, 1024 * 1024)
+                .unwrap();
+        }
+        assert!(engine.stats.reserve_transfer(id, peer, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn recheck_invalid_retry_reports_same_cause_for_commands_and_status() {
+        let root = tempfile::tempdir().unwrap();
+        let config = private_config(root.path());
+        let path = config.join("settings.json");
+        std::fs::create_dir(&path).unwrap();
+        let engine = headless_engine(root.path());
+        std::fs::rename(&path, config.join("unavailable")).unwrap();
+        let store = SettingsStore::new(path.clone());
+        store
+            .save(&Settings {
+                proxy_port: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        let token = CancellationToken::new();
+        let retry = engine
+            .restore_saved(Some(&token))
+            .await
+            .unwrap_err()
+            .to_string();
+        let snapshot = engine.snapshot().await;
+        assert!(!snapshot.running);
+        let message = snapshot.last_error.unwrap();
+        assert_eq!(engine.start().await.unwrap_err().to_string(), message);
+        assert_eq!(retry, message);
+        assert!(message.contains("Port HTTP") && message.contains(&path.display().to_string()));
+        assert!(message.contains("settings.last-good.json"));
+        store.save(&Settings::default()).unwrap();
+        engine.restore_saved(Some(&token)).await.unwrap();
+        assert!(engine.snapshot().await.last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn recheck_embedded_snapshot_revision_changes_after_automatic_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let config = private_config(root.path());
+        let path = config.join("settings.json");
+        std::fs::create_dir(&path).unwrap();
+        let engine = Engine::construct(config.clone(), root.path().join("cache"), false).unwrap();
+        // Start capturing placeholders and hold the final asynchronous status read
+        // until recovery publishes the real settings. No sleeps or scheduler races.
+        let hold = engine.offline_preparation.hold_status_for_test().await;
+        let mut pending = std::pin::pin!(engine.snapshot());
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("snapshot completed while status was locked"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(engine.state.try_lock().is_ok());
+        std::fs::rename(&path, config.join("unavailable")).unwrap();
+        let recovered = Settings {
+            cache_enabled: true,
+            listen_ip: Some("192.168.1.3".into()),
+            ..Default::default()
+        };
+        SettingsStore::new(path.clone()).save(&recovered).unwrap();
+        let expected = std::fs::read(&path).unwrap();
+        engine
+            .restore_saved(Some(&CancellationToken::new()))
+            .await
+            .unwrap();
+        drop(hold);
+        let before = serde_json::to_value(pending.await).unwrap();
+        let after = serde_json::to_value(engine.snapshot().await).unwrap();
+        assert_eq!(before["settings"]["cacheEnabled"], false);
+        assert!(before["revision"].is_null());
+        assert_eq!(after["settings"]["cacheEnabled"], true);
+        assert_eq!(after["settings"]["listenIp"], "192.168.1.3");
+        assert!(std::fs::read(&path).unwrap() == expected);
+        assert!(std::fs::read(config.join("settings.last-good.json")).unwrap() == expected);
+        assert_ne!(before["revision"], after["revision"]);
+        assert!(
+            !engine
+                .matches_draft_revision(before["revision"].as_str())
+                .await
+        );
+        assert!(!engine.matches_draft_revision(Some("stale")).await);
+        assert!(
+            engine
+                .matches_draft_revision(after["revision"].as_str())
+                .await
+        );
+        assert!(after["revision"].is_string());
+    }
+
+    #[tokio::test]
+    async fn review_recovery_refuses_cache_and_offline_mutations() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = private_config(directory.path());
+        std::fs::write(config.join("settings.json"), "{").unwrap();
+        let engine = headless_engine(directory.path());
+        assert!(matches!(
+            engine.clear_cache().await,
+            Err(EngineError::Config(_))
+        ));
+        assert!(matches!(
+            engine.release_offline_pin("missing").await,
+            Err(EngineError::Config(_))
+        ));
+        assert!(matches!(
+            engine.cancel_offline_preparation("missing").await,
+            Err(EngineError::Config(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn review_maintenance_retries_read_error_without_creating_defaults() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = private_config(directory.path());
+        let path = config.join("settings.json");
+        std::fs::create_dir(&path).unwrap();
+        let engine = headless_engine(directory.path());
+        assert!(engine.ensure_settings_ready().is_err());
+        std::fs::rename(&path, config.join("unavailable")).unwrap();
+        let token = CancellationToken::new();
+        assert!(engine.restore_saved(Some(&token)).await.is_err());
+        assert!(!path.exists());
+        let settings = Settings {
+            history_retention_days: 90,
+            proxy_port: unused_loopback_port().await,
+            ..Default::default()
+        };
+        SettingsStore::new(path.clone()).save(&settings).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(engine.restore_saved(Some(&token)).await.is_err());
+            assert!(engine.ensure_settings_ready().is_err());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        engine.restore_saved(Some(&token)).await.unwrap();
+        engine.ensure_settings_ready().unwrap();
+        assert_eq!(engine.stats.history_retention_days(), Some(90));
+        let snapshot = engine.snapshot().await;
+        assert!(snapshot.last_error.is_none());
+        assert_eq!(snapshot.settings, settings);
+    }
+
+    #[tokio::test]
+    async fn unreadable_settings_preserve_last_good_copy_and_block_mutations() {
+        for headless in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let config = root.path().join("config");
+            let engine = headless_engine(root.path());
+            let mut settings = engine.snapshot().await.settings;
+            settings.proxy_port = unused_loopback_port().await;
+            engine.apply_settings(settings.clone()).await.unwrap();
+            let path = engine.settings_path().to_owned();
+            let backup = config.join("settings.last-good.json");
+            let good = std::fs::read(&path).unwrap();
+            drop(engine);
+            let mut future = serde_json::to_value(&settings).unwrap();
+            future["futureOption"] = true.into();
+            let unknown_field = serde_json::to_vec(&future).unwrap();
+            let future_version = serde_json::to_vec(&Settings {
+                version: 2,
+                ..settings.clone()
+            })
+            .unwrap();
+            for damaged in [b"{".as_slice(), &unknown_field, &future_version] {
+                std::fs::write(&path, damaged).unwrap();
+                let engine = if headless {
+                    headless_engine(root.path())
+                } else {
+                    Engine::new(config.clone(), root.path().join("cache")).unwrap()
+                };
+                assert!(engine.start_saved().await.is_err());
+                assert!(engine.start().await.is_err());
+                assert!(engine.apply_settings(settings.clone()).await.is_err());
+                assert!(engine.stop().await.is_err());
+                let snapshot = engine.snapshot().await;
+                assert!(!snapshot.running && !snapshot.settings.enabled);
+                assert!(snapshot.last_error.unwrap().contains("settings.json"));
+                engine.shutdown().await;
+                assert_eq!(std::fs::read(&path).unwrap(), damaged);
+                assert!(std::fs::read(&backup).unwrap() == good);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(
+                        std::fs::metadata(&backup).unwrap().permissions().mode() & 0o077,
+                        0
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn transfer_reset_returns_stats_without_changing_engine_or_persisted_settings() {
         let directory = tempfile::tempdir().unwrap();
         let engine = headless_engine(directory.path());
@@ -1228,6 +1997,19 @@ mod engine_tests {
         assert_eq!(after.running, before.running);
         assert_eq!(after.last_error, before.last_error);
         assert_eq!(std::fs::read(engine.settings_path()).unwrap(), file);
+    }
+
+    #[tokio::test]
+    async fn review_size_preflight_precedes_runtime_transition() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = headless_engine(directory.path());
+        let before = engine.state.lock().await.generation;
+        let mut settings = engine.snapshot().await.settings;
+        settings.lan_auth_enabled = false;
+        settings.proxy_username = "x".repeat(MAX_SETTINGS_BYTES);
+        settings.validate(&[]).unwrap();
+        assert!(engine.apply_settings(settings).await.is_err());
+        assert_eq!(engine.state.lock().await.generation, before);
     }
 
     #[tokio::test]
@@ -1729,6 +2511,7 @@ mod engine_tests {
             store
                 .save(&Settings {
                     https_mode: mode,
+                    https_device_scope: HttpsDeviceScope::AllDevices,
                     https_inspect_hosts: vec!["example.com".into()],
                     https_client_trust_acknowledged: true,
                     ..Settings::default()
@@ -1743,8 +2526,12 @@ mod engine_tests {
             assert!(!engine.snapshot().await.tls_inspection_ready);
             let mut state = engine.state.lock().await;
             for requested in [HttpsMode::Inspect, HttpsMode::Tunnel] {
+                let settings = Settings {
+                    https_mode: requested,
+                    ..state.settings.clone()
+                };
                 engine
-                    .ensure_tls_inspection_ready(&mut state, requested)
+                    .ensure_tls_inspection_ready(&mut state, &settings)
                     .unwrap();
                 assert!(!state.tls_inspection_ready);
             }
@@ -2071,6 +2858,7 @@ mod engine_tests {
     /// Valid opt-in Inspect: explicit allowlist and client-trust acknowledgement.
     fn allow_inspect(settings: &mut Settings) {
         settings.https_mode = HttpsMode::Inspect;
+        settings.https_device_scope = HttpsDeviceScope::AllDevices;
         settings.https_inspect_hosts = vec!["example.com".into()];
         settings.https_client_trust_acknowledged = true;
     }
@@ -2244,12 +3032,240 @@ mod engine_tests {
         engine.shutdown().await;
     }
 
+    fn main_https_mode(engine: &Engine) -> serde_json::Value {
+        let file = std::fs::read(engine.settings_path()).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&file).unwrap()["httpsMode"].clone()
+    }
+
+    /// A headless engine that inspects, with one profile called `phone`.
+    async fn phone_inspecting_engine(root: &std::path::Path, scope: HttpsDeviceScope) -> Engine {
+        private_config(root);
+        let engine = headless_engine(root);
+        engine.prepare_https_authority().await.unwrap();
+        let mut settings = engine.snapshot().await.settings;
+        allow_inspect(&mut settings);
+        settings.https_device_scope = scope;
+        settings.device_profiles = vec![serde_json::from_value(serde_json::json!({
+            "id":"phone", "name":"Phone", "username":"phone_user", "password":"x".repeat(24)
+        }))
+        .unwrap()];
+        settings.https_inspect_profiles = vec!["phone".into()];
+        engine.apply_settings(settings).await.unwrap();
+        engine
+    }
+
+    fn choices(snapshot: &AppSnapshot) -> Vec<(&str, DeviceChoice)> {
+        let statuses = snapshot.https_devices.iter();
+        statuses.map(|s| (s.device.as_str(), s.choice)).collect()
+    }
+
+    #[tokio::test]
+    async fn an_older_version_never_inspects_a_device_kept_in_the_tunnel() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = phone_inspecting_engine(root.path(), HttpsDeviceScope::AllDevices).await;
+        assert_eq!(main_https_mode(&engine), "inspect");
+        let before = engine.snapshot().await.settings;
+
+        // 1.3.0 reads only this file and knows no exceptions.
+        engine
+            .set_device_inspection("ip:192.168.1.30", false)
+            .await
+            .unwrap();
+        assert_eq!(main_https_mode(&engine), "tunnel");
+        let engine = headless_engine(root.path());
+        let restarted = engine.snapshot().await;
+        assert_eq!(restarted.settings, before, "this version still inspects");
+        assert_eq!(
+            choices(&restarted),
+            [("ip:192.168.1.30", DeviceChoice::Tunnel)]
+        );
+        engine.rotate_proxy_password().await.unwrap();
+        assert_eq!(main_https_mode(&engine), "tunnel", "every save keeps it");
+        engine
+            .set_device_inspection("ip:192.168.1.30", true)
+            .await
+            .unwrap();
+        assert_eq!(main_https_mode(&engine), "inspect");
+
+        // Inspection of everyone turned on in the older version keeps the exception.
+        engine
+            .set_device_inspection("profile:phone", false)
+            .await
+            .unwrap();
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(engine.settings_path()).unwrap()).unwrap();
+        file["httpsMode"] = "inspect".into();
+        std::fs::write(engine.settings_path(), file.to_string()).unwrap();
+        let engine = headless_engine(root.path());
+        assert_eq!(main_https_mode(&engine), "tunnel");
+        assert_eq!(
+            engine.snapshot().await.settings.https_mode,
+            HttpsMode::Inspect
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_version_uses_tunnels_after_automatic_and_lost_decisions() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = phone_inspecting_engine(root.path(), HttpsDeviceScope::SelectedDevices).await;
+        let phone = https_devices::DeviceKey::Profile("phone".into());
+        for host in ["a.test", "b.test", "c.test"] {
+            engine.tls_inspection.devices().rejected(
+                &phone,
+                host,
+                https_devices::Rejection::Certificate,
+                true,
+            );
+        }
+        let mut settings = engine.snapshot().await.settings;
+        settings.https_device_scope = HttpsDeviceScope::AllDevices;
+        engine.apply_settings(settings.clone()).await.unwrap();
+        let snapshot = engine.snapshot().await;
+        assert_eq!(
+            choices(&snapshot),
+            [("profile:phone", DeviceChoice::AutoTunnel)]
+        );
+        assert_eq!(main_https_mode(&engine), "tunnel");
+        engine
+            .set_device_inspection("profile:phone", true)
+            .await
+            .unwrap();
+        assert_eq!(main_https_mode(&engine), "inspect");
+
+        let status = root.path().join("config").join(https_devices::STATUS_FILE);
+        std::fs::write(&status, "{").unwrap();
+        let engine = headless_engine(root.path());
+        assert_eq!(main_https_mode(&engine), "tunnel");
+        assert_eq!(engine.snapshot().await.settings, settings);
+        engine
+            .set_device_inspection("all-devices", true)
+            .await
+            .unwrap();
+        assert_eq!(main_https_mode(&engine), "inspect");
+    }
+
+    #[tokio::test]
+    async fn removed_decisions_that_kept_a_device_in_the_tunnel_are_reported() {
+        for scope in [
+            HttpsDeviceScope::SelectedDevices,
+            HttpsDeviceScope::AllDevices,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let status = root.path().join("config").join(https_devices::STATUS_FILE);
+            let phone = https_devices::DeviceKey::Profile("phone".into());
+            let engine = phone_inspecting_engine(root.path(), scope).await;
+            let undecided = [("all-devices", DeviceChoice::Undecided)];
+            // Without any exception a missing file is the normal state.
+            assert!(!status.exists());
+            let restarted = headless_engine(root.path());
+            assert!(choices(&restarted.snapshot().await).is_empty());
+
+            engine
+                .set_device_inspection("profile:phone", false)
+                .await
+                .unwrap();
+            std::fs::remove_file(&status).unwrap();
+            for _ in 0..2 {
+                let engine = headless_engine(root.path());
+                assert_eq!(choices(&engine.snapshot().await), undecided);
+                let devices = engine.tls_inspection.devices();
+                assert!(devices.should_tunnel(&phone, "example.com"));
+            }
+            let engine = headless_engine(root.path());
+            engine
+                .set_device_inspection("all-devices", true)
+                .await
+                .unwrap();
+            std::fs::remove_file(&status).unwrap();
+            let engine = headless_engine(root.path());
+            assert!(choices(&engine.snapshot().await).is_empty(), "confirmed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_device_that_would_not_be_inspected_is_refused_and_choosing_it_again_retries() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = phone_inspecting_engine(root.path(), HttpsDeviceScope::SelectedDevices).await;
+        for device in ["ip:192.168.1.30", "this-computer"] {
+            assert!(engine.set_device_inspection(device, true).await.is_err());
+            engine.set_device_inspection(device, false).await.unwrap();
+        }
+        engine
+            .set_device_inspection("profile:phone", false)
+            .await
+            .unwrap();
+        let chosen = engine.snapshot().await.settings;
+        let mut without = chosen.clone();
+        without.https_inspect_profiles.clear();
+        engine.apply_settings(without).await.unwrap();
+        assert!(engine
+            .set_device_inspection("profile:phone", true)
+            .await
+            .is_err());
+        engine.apply_settings(chosen.clone()).await.unwrap();
+        let phone = https_devices::DeviceKey::Profile("phone".into());
+        let devices = engine.tls_inspection.devices();
+        assert!(!devices.should_tunnel(&phone, "example.com"));
+        let mut tunnel = chosen;
+        tunnel.https_mode = HttpsMode::Tunnel;
+        engine.apply_settings(tunnel).await.unwrap();
+        assert!(engine
+            .set_device_inspection("profile:phone", true)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn maintenance_saves_a_device_decision_that_could_not_be_written() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = phone_inspecting_engine(root.path(), HttpsDeviceScope::AllDevices).await;
+        let status = root.path().join("config").join(https_devices::STATUS_FILE);
+        std::fs::create_dir(&status).unwrap();
+        let phone = https_devices::DeviceKey::Profile("phone".into());
+        assert!(matches!(
+            engine.set_device_inspection("profile:phone", false).await,
+            Err(EngineError::DeviceDecisionUnsaved(_))
+        ));
+        let devices = engine.tls_inspection.devices();
+        assert!(devices.should_tunnel(&phone, "example.com"), "at once");
+        std::fs::remove_dir(&status).unwrap();
+        let tick = CancellationToken::new();
+        engine.restore_saved(Some(&tick)).await.unwrap();
+        assert!(status.is_file());
+        assert_eq!(main_https_mode(&engine), "tunnel");
+    }
+
+    #[test]
+    fn inspecting_only_phones_never_touches_the_trust_store_of_this_computer() {
+        let mut settings = Settings::default();
+        allow_inspect(&mut settings);
+        settings.https_inspect_profiles = vec!["phone".into()];
+        for (scope, this_computer, installs) in [
+            (HttpsDeviceScope::SelectedDevices, false, false),
+            (HttpsDeviceScope::SelectedDevices, true, true),
+            (HttpsDeviceScope::AllDevices, false, true),
+        ] {
+            settings.https_device_scope = scope;
+            settings.https_inspect_this_computer = this_computer;
+            let (mut ready, mut installed) = (false, 0);
+            for _ in 0..2 {
+                trust_inspected_computer(&settings, &mut ready, || {
+                    installed += 1;
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            }
+            assert_eq!((ready, installed), (installs, usize::from(installs)));
+        }
+    }
+
     #[tokio::test]
     async fn headless_loads_saved_inspect_profile_stopped_and_allows_switching_to_tunnel() {
         let mut acknowledged = Settings::default();
         allow_inspect(&mut acknowledged);
         let unacknowledged = Settings {
             https_mode: HttpsMode::Inspect,
+            https_device_scope: crate::HttpsDeviceScope::AllDevices,
             ..Settings::default()
         };
         for (saved_profile, valid_profile) in [(unacknowledged, false), (acknowledged, true)] {

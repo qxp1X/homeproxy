@@ -1,7 +1,7 @@
-use crate::https_policy::{
-    host_matches_inspection_bypass, host_matches_pinned_update_service, host_matches_video_tunnel,
-    normalized_host,
+use crate::https_devices::{
+    any_device_selected, device_is_selected, moves_by_itself, DeviceKey, Rejection,
 };
+use crate::https_policy::host_matches_inspection_bypass;
 #[cfg(test)]
 use crate::HttpsMode;
 use std::{
@@ -73,10 +73,6 @@ const MAX_HEADER_BUFFER: usize = 32 * 1024;
 const MAX_CONNECTIONS: usize = 256;
 const MAX_CONNECTIONS_PER_PEER: usize = 128;
 const MAX_SOCKS5_METHODS: usize = 16;
-const MAX_INSPECTION_FAIL_OPEN_HOSTS: usize = 256;
-// A client that rejected (or never finished) our TLS for a host keeps doing so; a short
-// window made such apps fail again on every expiry. Tunnels keep origin TLS intact.
-const INSPECTION_FAIL_OPEN_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const VIA_VALUE: &str = "1.1 homeproxy";
 const CA_DOWNLOAD_HOST: &str = "homeproxy.test";
 const CA_DOWNLOAD_PATH: &str = "/ca.cer";
@@ -136,51 +132,6 @@ struct ProxyContext {
     buffer_budget: Arc<Semaphore>,
     host_addresses: Arc<HashSet<IpAddr>>,
     tls_inspection: TlsInspection,
-    inspection_bypass: InspectionBypass,
-}
-
-#[derive(Clone, Default)]
-struct InspectionBypass {
-    retries: Arc<StdMutex<HashMap<(IpAddr, String), Instant>>>,
-}
-
-impl InspectionBypass {
-    fn should_bypass(&self, peer: IpAddr, host: &str) -> bool {
-        if host_matches_inspection_bypass(host)
-            || host_matches_video_tunnel(host)
-            || host_matches_pinned_update_service(host)
-        {
-            return true;
-        }
-        let key = (peer, normalized_host(host));
-        let now = Instant::now();
-        let Ok(mut retries) = self.retries.lock() else {
-            return false;
-        };
-        retries.retain(|_, expires_at| *expires_at > now);
-        retries
-            .get(&key)
-            .is_some_and(|expires_at| *expires_at > now)
-    }
-
-    fn remember_rejected_inspection(&self, peer: IpAddr, host: &str) {
-        let Ok(mut retries) = self.retries.lock() else {
-            return;
-        };
-        let now = Instant::now();
-        retries.retain(|_, expires_at| *expires_at > now);
-        let key = (peer, normalized_host(host));
-        if !retries.contains_key(&key) && retries.len() >= MAX_INSPECTION_FAIL_OPEN_HOSTS {
-            if let Some(oldest) = retries
-                .iter()
-                .min_by_key(|(_, expires_at)| **expires_at)
-                .map(|(key, _)| key.clone())
-            {
-                retries.remove(&oldest);
-            }
-        }
-        retries.insert(key, now + INSPECTION_FAIL_OPEN_TTL);
-    }
 }
 
 struct PrefixedStream {
@@ -252,6 +203,8 @@ struct InspectedOrigin {
     cancellation: CancellationToken,
     stats: Arc<Stats>,
     io_activity: Arc<ConnectionActivity>,
+    /// The inspected device, unknown when HomeProxy itself prepares content.
+    device: Option<DeviceKey>,
 }
 
 impl InspectedOrigin {
@@ -270,6 +223,7 @@ impl InspectedOrigin {
             cancellation: context.cancellation.clone(),
             stats: context.stats.clone(),
             io_activity: connection_activity(context),
+            device: None,
         }
     }
 
@@ -442,6 +396,7 @@ impl Drop for ConnectionPermit {
 }
 
 pub struct ProxyHandle {
+    dns_health: crate::lan_dns::DnsHealth,
     context: ProxyContext,
     cache: CacheStore,
     cache_enabled: Arc<AtomicBool>,
@@ -464,7 +419,10 @@ impl ProxyHandle {
     }
 
     pub(crate) fn runtime_error(&self) -> Option<String> {
-        self.context.stats.listener_error()
+        self.context
+            .stats
+            .listener_error()
+            .or_else(|| self.dns_health.error())
     }
 
     pub async fn stop(mut self) {
@@ -560,6 +518,9 @@ pub(crate) async fn start_proxy(
         cancellation.clone(),
     ) {
         Ok(mut handle) => {
+            if let Some(dns) = &dns {
+                handle.dns_health = dns.health.clone();
+            }
             let original = handle.join;
             handle.join = tokio::spawn(async move {
                 let result = original.await.unwrap_or_else(|_| {
@@ -586,6 +547,16 @@ async fn bind_listener(
     endpoint: SocketAddr,
     protocol: ListenerProtocol,
 ) -> Result<BoundListener, ProxyError> {
+    // Keep the synthetic LAN adapter inside the test process's loopback network.
+    #[cfg(test)]
+    let endpoint = if crate::config::TEST_LAN_IP
+        .try_with(|ip| IpAddr::V4(*ip) == endpoint.ip())
+        .unwrap_or(false)
+    {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+    } else {
+        endpoint
+    };
     let listener = TcpListener::bind(endpoint)
         .await
         .map_err(|source| ProxyError::Bind {
@@ -705,10 +676,10 @@ fn spawn_proxy_with_cancellation(
         buffer_budget,
         host_addresses: Arc::new(host_addresses),
         tls_inspection,
-        inspection_bypass: InspectionBypass::default(),
     };
     let join = tokio::spawn(run_listeners(listeners, context.clone()));
     Ok(ProxyHandle {
+        dns_health: Default::default(),
         context,
         cache,
         cancellation,
@@ -1229,19 +1200,22 @@ async fn handle_request(
     }
     let requires_auth = request_requires_lan_auth(peer.ip(), &context.settings);
     let provided_auth = request.headers().contains_key(PROXY_AUTHORIZATION);
-    let principal = context.auth.authenticate(&request, &context.settings);
+    let authentication = context.auth.authenticate(&request, &context.settings);
     if (requires_auth || (provided_auth && !context.settings.device_profiles.is_empty()))
-        && principal.is_none()
+        && authentication.is_err()
     {
         context
             .stats
             .activity_authentication(context.activity_id, false);
-        return proxy_auth_required(
-            context
-                .auth
-                .challenge(request.method(), &request.uri().to_string()),
-        );
+        let mut challenge = context
+            .auth
+            .challenge(request.method(), &request.uri().to_string());
+        if matches!(authentication, Err(crate::auth::AuthError::Stale)) {
+            challenge.push_str(", stale=true");
+        }
+        return proxy_auth_required(challenge);
     }
+    let principal = authentication.ok();
     if let Some(username) = principal.as_deref() {
         match context.stats.fresh_principal_transfer_decision(
             context.activity_id,
@@ -1309,7 +1283,8 @@ async fn handle_request(
     request.headers_mut().remove(PROXY_AUTHORIZATION);
 
     if request.method() == Method::CONNECT {
-        return connect_tunnel(request, peer, external_device, &context)
+        let device = DeviceKey::new(&context.settings, principal.as_deref(), peer.ip());
+        return connect_tunnel(request, peer, device, external_device, &context)
             .await
             .unwrap_or_else(|error| {
                 context
@@ -1337,14 +1312,19 @@ fn connect_adblock_mode(host: &str, configured: AdblockMode) -> AdblockMode {
     }
 }
 
+/// `device` is `None` for work of HomeProxy itself, such as offline preparation.
 fn connect_should_bypass_inspection(
     context: &ProxyContext,
+    device: Option<&DeviceKey>,
     peer: IpAddr,
     host: &str,
     port: u16,
 ) -> bool {
     !crate::https_policy::host_is_inspected(&context.settings, host)
-        || context.inspection_bypass.should_bypass(peer, host)
+        || device.map_or(!any_device_selected(&context.settings), |device| {
+            !device_is_selected(&context.settings, device)
+                || context.tls_inspection.devices().should_tunnel(device, host)
+        })
         || loopback_nonstandard_connect(peer, port, context.allow_private_destinations)
         // These service ports carry TCP protocols that need not start with TLS.
         || (!context.allow_private_destinations && tcp_service_port(port))
@@ -1369,6 +1349,7 @@ fn loopback_nonstandard_connect(peer: IpAddr, port: u16, allow_private_destinati
 async fn connect_tunnel(
     request: Request<Incoming>,
     peer: SocketAddr,
+    device: DeviceKey,
     external_device: bool,
     context: &ProxyContext,
 ) -> Result<Response<ProxyBody>, ProxyError> {
@@ -1405,7 +1386,7 @@ async fn connect_tunnel(
         .connection_permit
         .clone()
         .ok_or(ProxyError::Busy("Spojení nemá platný limit."))?;
-    if connect_should_bypass_inspection(context, peer.ip(), &host, port) {
+    if connect_should_bypass_inspection(context, Some(&device), peer.ip(), &host, port) {
         return raw_connect_tunnel(request, external_device, context, host, port, tunnel_permit)
             .await;
     }
@@ -1413,13 +1394,26 @@ async fn connect_tunnel(
     context
         .stats
         .connection_protocol(context.activity_id, "inspect");
-    let origin = InspectedOrigin::new(&host, port, context);
+    let mut origin = InspectedOrigin::new(&host, port, context);
+    origin.device = Some(device.clone());
     context.stats.tunnel();
 
     let cancellation = context.cancellation.clone();
     let inner_context = context.clone();
     let rejected_host = host.clone();
-    let rejected_peer = peer.ip();
+    let remember_rejection = {
+        let context = context.clone();
+        let device = device.clone();
+        move |rejection| {
+            context.tls_inspection.devices().rejected(
+                &device,
+                &rejected_host,
+                rejection,
+                moves_by_itself(&context.settings),
+            );
+            context.stats.inspection_fail_open_remembered();
+        }
+    };
     context.tasks.spawn(async move {
         let _tunnel_permit = tunnel_permit;
         let upgraded = tokio::select! {
@@ -1474,10 +1468,7 @@ async fn connect_tunnel(
                 inner_context
                     .stats
                     .activity_error(inner_context.activity_id, "TLS-client-hello-invalid");
-                inner_context
-                    .inspection_bypass
-                    .remember_rejected_inspection(rejected_peer, &rejected_host);
-                inner_context.stats.inspection_fail_open_remembered();
+                remember_rejection(Rejection::Other);
                 return;
             }
         };
@@ -1492,20 +1483,14 @@ async fn connect_tunnel(
                 inner_context
                     .stats
                     .activity_error(inner_context.activity_id, "TLS-handshake-timeout");
-                inner_context
-                    .inspection_bypass
-                    .remember_rejected_inspection(rejected_peer, &rejected_host);
-                inner_context.stats.inspection_fail_open_remembered();
+                remember_rejection(Rejection::Other);
                 return;
             }
-            Ok(Err(_)) => {
+            Ok(Err(error)) => {
                 inner_context
                     .stats
                     .activity_error(inner_context.activity_id, "TLS-handshake-rejected");
-                inner_context
-                    .inspection_bypass
-                    .remember_rejected_inspection(rejected_peer, &rejected_host);
-                inner_context.stats.inspection_fail_open_remembered();
+                remember_rejection(Rejection::from_handshake(&error));
                 return;
             }
         };
@@ -1516,6 +1501,8 @@ async fn connect_tunnel(
             inner_context
                 .stats
                 .activity_error(inner_context.activity_id, "TLS-SNI-authority-mismatch");
+            // Retrying the same way can never succeed, for example with encrypted SNI.
+            remember_rejection(Rejection::Other);
             return;
         }
         // Start the inspected application window after the separate TLS handshake.
@@ -1527,10 +1514,17 @@ async fn connect_tunnel(
         let client_tls = transport::ProgressIo::new(client_tls, io_activity.clone());
         let activity_stats = inner_context.stats.clone();
         let activity_id = inner_context.activity_id;
+        let devices = inner_context.tls_inspection.devices().clone();
+        let trusting_device = device.clone();
+        let trust_noted = AtomicBool::new(false);
         let service = service_fn(move |request| {
             let context = inner_context.clone();
             let origin = origin.clone();
             let authority = authority.clone();
+            // A finished handshake alone is not enough: pinned apps close right after it.
+            if !trust_noted.swap(true, Ordering::Relaxed) {
+                context.tls_inspection.devices().trusted(&trusting_device);
+            }
             async move {
                 let result = handle_inspected_request(request, &authority, origin, &context).await;
                 record_successful_external_result(&context.stats, external_device, result.is_ok());
@@ -1551,7 +1545,15 @@ async fn connect_tunnel(
         let connection = builder
             .serve_connection(TokioIo::new(client_tls), service)
             .with_upgrades();
-        match transport::bounded(connection, &cancellation, idle_timeout, &io_activity).await {
+        let bounded = transport::bounded(connection, &cancellation, idle_timeout, &io_activity);
+        let outcome = tokio::select! {
+            outcome = bounded => outcome,
+            _ = devices.moved_to_tunnel(&device) => {
+                cancellation.cancel();
+                transport::BoundOutcome::Cancelled
+            }
+        };
+        match outcome {
             transport::BoundOutcome::Finished(result) => {
                 record_connection_result(
                     &activity_stats,
@@ -3046,6 +3048,11 @@ async fn forward_websocket(
     context
         .stats
         .cache_outcome(context.activity_id, "bypass", Some("websocket"));
+    let device = match &origin {
+        WebOrigin::Inspected(origin) => origin.device.clone(),
+        WebOrigin::Plain { .. } => None,
+    };
+    let devices = context.tls_inspection.devices().clone();
     let client_upgrade = upgrade::on(&mut request);
     prepare_origin_request(&mut request, false)?;
     request
@@ -3111,10 +3118,21 @@ async fn forward_websocket(
         };
         let mut client = TokioIo::new(client);
         let mut origin = TokioIo::new(origin);
-        match transport::relay(
+        let moved = async {
+            match &device {
+                Some(device) => devices.moved_to_tunnel(device).await,
+                None => std::future::pending().await,
+            }
+        };
+        let relay = transport::relay(
             &mut client, &mut origin, &cancellation, idle_timeout,
             || stats.connection_progress(id),
-        ).await {
+        );
+        let outcome = tokio::select! {
+            outcome = relay => outcome,
+            _ = moved => transport::RelayOutcome::Cancelled,
+        };
+        match outcome {
             transport::RelayOutcome::Finished(result) => { record_connection_result(&stats, id, &result, "WebSocket-relay-failed"); }
             transport::RelayOutcome::Idle => stats.connection_idle_closed(id),
             transport::RelayOutcome::Cancelled => {},
@@ -4355,6 +4373,7 @@ mod tests {
         let handle = spawn_proxy_with_listeners(
             Settings {
                 https_mode: HttpsMode::Inspect,
+                https_device_scope: crate::HttpsDeviceScope::AllDevices,
                 https_client_trust_acknowledged: true,
                 https_inspect_hosts: vec!["127.0.0.1".into(), "example.com".into()],
                 ..Settings::default()
@@ -4573,8 +4592,25 @@ mod tests {
 
     #[test]
     fn video_clients_get_a_raw_tls_tunnel_on_the_first_connection() {
-        let bypass = InspectionBypass::default();
-        let peer = "192.168.1.25".parse().unwrap();
+        let settings = Settings {
+            https_mode: HttpsMode::Inspect,
+            https_device_scope: crate::HttpsDeviceScope::AllDevices,
+            https_client_trust_acknowledged: true,
+            https_inspection_scope: crate::HttpsInspectionScope::SelectedHosts,
+            https_inspect_hosts: [
+                "youtube.com",
+                "*.youtube.com",
+                "*.googlevideo.com",
+                "*.ytimg.com",
+                "googleapis.com",
+                "*.googleapis.com",
+                "notyoutube.com",
+                "youtube.com.attacker.test",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Settings::default()
+        };
         for host in [
             "youtube.com",
             "www.youtube.com",
@@ -4584,7 +4620,7 @@ mod tests {
             "youtube.googleapis.com",
         ] {
             assert!(
-                bypass.should_bypass(peer, host),
+                !crate::https_policy::host_is_inspected(&settings, host),
                 "{host} must not require a failed inspection retry"
             );
         }
@@ -4594,7 +4630,7 @@ mod tests {
             "googleapis.com",
             "other.googleapis.com",
         ] {
-            assert!(!bypass.should_bypass(peer, host));
+            assert!(crate::https_policy::host_is_inspected(&settings, host));
         }
         assert_eq!(
             connect_adblock_mode("www.youtube.com", AdblockMode::Mild),
@@ -4774,14 +4810,22 @@ mod tests {
 
     #[test]
     fn delivery_optimization_keeps_pinned_cloud_tls_untouched() {
-        let bypass = InspectionBypass::default();
-        let peer = "192.168.68.80".parse().unwrap();
+        let settings = Settings {
+            https_mode: HttpsMode::Inspect,
+            https_device_scope: crate::HttpsDeviceScope::AllDevices,
+            https_client_trust_acknowledged: true,
+            https_inspection_scope: crate::HttpsInspectionScope::AllSupportedHosts,
+            ..Settings::default()
+        };
         for host in [
             "geo.prod.do.dsp.mp.microsoft.com",
             "array1.prod.do.dsp.mp.microsoft.com",
             "GEO.PROD.DO.DSP.MP.MICROSOFT.COM.",
         ] {
-            assert!(bypass.should_bypass(peer, host), "{host}");
+            assert!(
+                !crate::https_policy::host_is_inspected(&settings, host),
+                "{host}"
+            );
         }
         for host in [
             "notdo.dsp.mp.microsoft.com",
@@ -4789,7 +4833,10 @@ mod tests {
             "www.microsoft.com",
             "download.windowsupdate.com",
         ] {
-            assert!(!bypass.should_bypass(peer, host), "{host}");
+            assert!(
+                crate::https_policy::host_is_inspected(&settings, host),
+                "{host}"
+            );
         }
     }
 
@@ -5087,20 +5134,6 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
             5222,
             false
-        ));
-
-        let dynamic = InspectionBypass::default();
-        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        for index in 0..(MAX_INSPECTION_FAIL_OPEN_HOSTS + 8) {
-            dynamic.remember_rejected_inspection(peer, &format!("pinned-{index}.example"));
-        }
-        assert_eq!(
-            dynamic.retries.lock().unwrap().len(),
-            MAX_INSPECTION_FAIL_OPEN_HOSTS
-        );
-        assert!(dynamic.should_bypass(
-            peer,
-            &format!("pinned-{}.example", MAX_INSPECTION_FAIL_OPEN_HOSTS + 7)
         ));
     }
 
@@ -6009,6 +6042,7 @@ mod tests {
         let handle = spawn_proxy_with_listeners(
             Settings {
                 https_mode: HttpsMode::Inspect,
+                https_device_scope: crate::HttpsDeviceScope::AllDevices,
                 https_inspection_scope: scope,
                 https_client_trust_acknowledged: true,
                 https_inspect_hosts: if scope == crate::HttpsInspectionScope::SelectedHosts {
@@ -6223,6 +6257,7 @@ mod tests {
         let handle = spawn_proxy_with_listeners(
             Settings {
                 https_mode: HttpsMode::Inspect,
+                https_device_scope: crate::HttpsDeviceScope::AllDevices,
                 https_client_trust_acknowledged: true,
                 https_inspect_hosts: vec!["127.0.0.1".into(), "example.com".into()],
                 ..Settings::default()
@@ -6742,6 +6777,10 @@ mod v1_tests;
 #[cfg(test)]
 #[path = "proxy/service_port_tests.rs"]
 mod service_port_tests;
+
+#[cfg(test)]
+#[path = "proxy/device_inspection_tests.rs"]
+mod device_inspection_tests;
 
 #[cfg(test)]
 #[path = "proxy/udp_tests.rs"]

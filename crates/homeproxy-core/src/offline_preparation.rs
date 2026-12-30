@@ -384,6 +384,11 @@ impl OfflinePreparation {
             .map_err(|_| OfflinePreparationError::new("manifest-write-failed"))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn hold_status_for_test(&self) -> impl Drop + '_ {
+        self.state.lock().await
+    }
+
     pub(crate) async fn status(
         &self,
         cache: &CacheStore,
@@ -417,9 +422,9 @@ impl OfflinePreparation {
                         item.offline_ready =
                             prefetch::offline_ready(&snapshot, settings, &item.host)
                                 && (item.scheme != "https"
-                                    || crate::https_policy::host_is_inspected(
+                                    || (crate::https_policy::host_is_inspected(
                                         settings, &item.host,
-                                    ));
+                                    ) && crate::https_devices::any_device_selected(settings)));
                     }
                 }
             }

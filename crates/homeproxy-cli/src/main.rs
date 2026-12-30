@@ -120,8 +120,24 @@ enum FilterAction {
 #[derive(Subcommand)]
 enum DevicesAction {
     List,
-    Allow { ip: Ipv4Addr },
-    Deny { ip: Ipv4Addr },
+    Allow {
+        ip: Ipv4Addr,
+    },
+    Deny {
+        ip: Ipv4Addr,
+    },
+    /// HTTPS inspection scope and devices that were moved to the tunnel.
+    Inspection,
+    /// Inspect a device again after HomeProxy moved it to the tunnel.
+    Inspect {
+        /// profile:ID, ip:ADDRESS, this-computer, or all-devices after lost decisions
+        device: String,
+    },
+    /// Keep a device in the tunnel without reading its HTTPS traffic.
+    Tunnel {
+        /// profile:ID, ip:ADDRESS or this-computer
+        device: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -466,7 +482,7 @@ async fn execute(cli: &Cli) -> Result<Value, CliError> {
         Action::Status
         | Action::Doctor
         | Action::Devices {
-            action: DevicesAction::List,
+            action: DevicesAction::List | DevicesAction::Inspection,
         }
         | Action::Config {
             action: ConfigAction::Show,
@@ -474,6 +490,18 @@ async fn execute(cli: &Cli) -> Result<Value, CliError> {
         | Action::Cache {
             action: CacheAction::Status,
         } => Command::Status,
+        Action::Devices {
+            action: DevicesAction::Inspect { device },
+        } => Command::SetDeviceInspection {
+            device: device.clone(),
+            inspect: true,
+        },
+        Action::Devices {
+            action: DevicesAction::Tunnel { device },
+        } => Command::SetDeviceInspection {
+            device: device.clone(),
+            inspect: false,
+        },
         Action::Start => Command::Start,
         Action::Stop => Command::Stop,
         Action::Devices {
@@ -621,11 +649,36 @@ async fn execute(cli: &Cli) -> Result<Value, CliError> {
             "deniedClientIps": response.pointer("/settings/deniedClientIps").cloned().unwrap_or_else(|| json!([])),
             "deviceLimits": response.pointer("/settings/deviceLimits").cloned().unwrap_or_else(|| json!([]))
         })),
+        Action::Devices {
+            action: DevicesAction::Inspection,
+        } => Ok(inspection_summary(&response)),
         Action::Cache {
             action: CacheAction::Status,
         } => cache_summary(&response),
         _ => Ok(response),
     }
+}
+
+/// With the shared details a device is not recognized as its profile.
+fn tunnel_confirmation(device: &str) -> String {
+    let condition = if device.starts_with("profile:") {
+        " while it signs in with the username and key of this profile, not the shared ones"
+    } else {
+        ""
+    };
+    format!("Device {device} stays in the tunnel{condition}")
+}
+
+fn inspection_summary(snapshot: &Value) -> Value {
+    let setting = |name: &str| snapshot["settings"][name].clone();
+    json!({
+        "httpsMode": setting("httpsMode"),
+        "httpsDeviceScope": setting("httpsDeviceScope"),
+        "httpsInspectProfiles": setting("httpsInspectProfiles"),
+        "httpsInspectThisComputer": setting("httpsInspectThisComputer"),
+        "devices": snapshot["httpsDevices"],
+        "selectionLost": snapshot["httpsDeviceSelectionLost"],
+    })
 }
 
 fn status_revision(value: &Value) -> Result<String, CliError> {
@@ -747,7 +800,7 @@ fn show_result(cli: &Cli, value: &Value) {
             action: ConfigAction::Show,
         }
         | Action::Devices {
-            action: DevicesAction::List,
+            action: DevicesAction::List | DevicesAction::Inspection,
         }
         | Action::Credentials {
             action: CredentialsAction::Show,
@@ -767,6 +820,12 @@ fn show_result(cli: &Cli, value: &Value) {
         Action::Devices {
             action: DevicesAction::Deny { ip },
         } => println!("Device {ip} denied"),
+        Action::Devices {
+            action: DevicesAction::Inspect { device },
+        } => println!("HTTPS inspection is allowed again: {device}"),
+        Action::Devices {
+            action: DevicesAction::Tunnel { device },
+        } => println!("{}", tunnel_confirmation(device)),
         Action::Credentials {
             action: CredentialsAction::Rotate,
         } => println!("Proxy password rotated; use `homeproxy credentials show` to view it"),
@@ -853,6 +912,27 @@ mod tests {
             assert!(Cli::try_parse_from(arguments).is_ok());
         }
         assert!(Cli::try_parse_from(["homeproxy", "tls", "export", "--format", "key"]).is_err());
+    }
+    #[test]
+    fn inspection_overview_and_device_choices_use_explicit_names() {
+        assert!(tunnel_confirmation("profile:phone").contains("not the shared ones"));
+        assert!(tunnel_confirmation("ip:192.168.1.30").ends_with("stays in the tunnel"));
+        let summary = inspection_summary(&json!({
+            "settings": {"httpsMode":"inspect","httpsDeviceScope":"selectedDevices",
+                "httpsInspectProfiles":["phone"],"httpsInspectThisComputer":false,
+                "proxyPassword":"secret"},
+            "httpsDevices":[{"device":"profile:phone","choice":"autoTunnel","changedUnixMs":1}],
+            "httpsDeviceSelectionLost": false
+        }));
+        assert_eq!(summary["devices"][0]["choice"], "autoTunnel");
+        assert_eq!(summary["httpsInspectProfiles"], json!(["phone"]));
+        assert!(!summary.to_string().contains("secret"));
+        for action in ["inspect", "tunnel"] {
+            assert!(
+                Cli::try_parse_from(["homeproxy", "devices", action, "ip:192.168.1.30"]).is_ok()
+            );
+            assert!(Cli::try_parse_from(["homeproxy", "devices", action]).is_err());
+        }
     }
     #[test]
     fn cache_status_preserves_unknown_usage_and_never_includes_credentials() {

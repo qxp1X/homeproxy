@@ -116,7 +116,9 @@ async fn streaming_round(cache: &CacheStore, prefix: &str) -> Vec<(usize, &'stat
     failures
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// The paused clock stands still during disk writes, so a slow or busy disk cannot
+// use up CACHE_STORE_WAIT. The cap itself is checked by the test with a held writer.
+#[tokio::test(start_paused = true)]
 async fn parallel_page_load_stores_every_buffered_response() {
     let dir = tempfile::tempdir().unwrap();
     let cache = CacheStore::new(dir.path().into());
@@ -135,7 +137,7 @@ async fn parallel_page_load_stores_every_buffered_response() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn parallel_page_load_admits_and_commits_every_streaming_fill() {
     let dir = tempfile::tempdir().unwrap();
     let cache = CacheStore::new(dir.path().into());

@@ -150,7 +150,7 @@ def main():
             session = created['sessionId']
             user_agent = js('return navigator.userAgent')
             wait_for(lambda: js('return !!document.querySelector("#notice") && !document.querySelector("#notice").hidden'))
-            assert 'systemctl' in js('return document.querySelector("#notice").innerText')
+            assert 'not running or not reachable' in js('return document.querySelector("#notice").innerText')
             shot('01-service-unavailable-en')
             check('real WebKitGTK window explains missing service without starting a private engine')
             daemon = boot()
@@ -165,9 +165,9 @@ def main():
                 assert adapter, 'Linux home interface is visible but not selected by the guide'
                 assert not js('return document.querySelector("#guide-prepare").disabled')
                 check('Linux primary network adapter is selected in the native setup guide')
-            assert js('return document.querySelector("#guide-https-mode option[value=inspect]").disabled')
+            assert not js('return document.querySelector("#guide-https-mode option[value=inspect]").disabled')
             assert js('return document.querySelector("input[value=hotspot]").closest("label").hidden')
-            check('Ubuntu guide visibly disables unsupported Inspect and hotspot setup')
+            check('Ubuntu guide offers supported Inspect and hides hotspot setup')
             click('[data-page="home"]')
             wait_for(lambda: js('return !document.querySelector("#service-toggle").disabled'))
             assert js('return document.querySelector("#hide-to-tray").hidden')
@@ -179,7 +179,7 @@ def main():
             shot('02-running-cs')
             check('Czech desktop starts the same daemon observed by CLI')
             click('[data-page="settings"]')
-            assert js('return document.querySelector("#https-mode option[value=inspect]").disabled')
+            assert not js('return document.querySelector("#https-mode option[value=inspect]").disabled')
             changed_port = free_port()
             type_in('#proxy-port', changed_port)
             cli('config', 'set', 'adblockMode', '"strict"')
@@ -211,6 +211,49 @@ def main():
             assert cli('status')['running']
             assert 'proxyPassword' not in cli('status')['settings']
             check('desktop password rotation updates the daemon and keeps the key masked')
+
+            def choose(selector, value):
+                js('''const select = document.querySelector(arguments[0]); select.value = arguments[1];
+                    select.dispatchEvent(new Event("change", {bubbles: true}));''', selector, value)
+            def save():
+                wait_for(lambda: not js('return document.querySelector("#save-settings").disabled'))
+                click('#save-settings')
+                wait_for(lambda: js('return document.querySelector("#settings-savebar").hidden'))
+            assert 'není potřeba' in js('return document.querySelector("#https-certificate-state").textContent')
+            assert js('return document.querySelector("#https-inspect-options").hidden')
+            choose('#https-mode', 'inspect')
+            choose('#https-inspection-scope', 'allSupportedHosts')
+            assert field('#https-device-scope') == 'selectedDevices'
+            assert js('return document.querySelector("#https-device-warning").textContent.trim()')
+            click('#prepare-tls')
+            wait_for(lambda: cli('tls', 'status')['prepared'])
+            wait_for(lambda: not js('return document.querySelector("#prepare-tls").disabled'))
+            click('[data-https-device="this-computer"]')
+            click('#https-trust-ack')
+            save()
+            chosen = cli('status')['settings']
+            assert (chosen['httpsMode'], chosen['httpsDeviceScope'], chosen['httpsInspectThisComputer']) == ('inspect', 'selectedDevices', True)
+            assert json.loads((root/'state/settings.json').read_text())['httpsMode'] == 'tunnel'
+            js('document.querySelector("#https-mode-title").scrollIntoView()')
+            shot('03b-inspected-devices-cs')
+            click('[data-page="guide"]')
+            # Only this computer is inspected, so a phone or TV has nothing to install.
+            assert js('return document.querySelector("#device-setup-card").hidden')
+            assert 'žádné další zařízení' in js('return document.querySelector("#certificate-not-needed-copy").textContent')
+            click('[data-page="settings"]')
+            choose('#https-device-scope', 'allDevices')
+            click('[data-page="guide"]')
+            assert not js('return document.querySelector("#device-setup-card").hidden')
+            click('[data-page="settings"]')
+            choose('#https-mode', 'tunnel')
+            save()
+            click('[data-page="guide"]')
+            assert js('return document.querySelector("#device-setup-card").hidden')
+            assert not js('return document.querySelector("#certificate-not-needed").hidden')
+            js('document.querySelector("#certificate-not-needed").scrollIntoView({block: "center"})')
+            shot('03c-no-certificate-needed-cs')
+            click('[data-page="settings"]')
+            check('HTTPS inspection is chosen per device and a tunnel asks for no certificate')
 
             original_port = cli('status')['settings']['proxyPort']
             type_in('#proxy-port', 0)

@@ -81,7 +81,7 @@ export default {
           { icon: 'traffic', tone: 'ink', title: 'Traffic overview', text: 'Who is connected, how much they sent and received, and what is happening right now. Page addresses, cookies and passwords are not recorded.' },
           { icon: 'devices', tone: 'ink', title: 'Limits and blocked devices', text: 'Slow a device down, give it a daily or monthly quota and time rules, or block it completely. A block stays in place after a restart.' },
           { icon: 'key', tone: 'ink', title: 'Sign-in required', text: 'Other devices sign in with a name and access key, so not everyone who joins your Wi‑Fi can use the proxy.' },
-          { icon: 'lock', tone: 'ink', title: 'HTTPS inspection only if you want it', text: 'By default, encrypted traffic passes through a tunnel HomeProxy can’t see into. Savings on HTTPS sites are opt-in, and only on devices that trust the HomeProxy certificate.' },
+          { icon: 'lock', tone: 'ink', title: 'HTTPS inspection only if you want it', text: 'By default, encrypted traffic passes through a tunnel HomeProxy can’t see into. Savings on HTTPS sites are opt-in, and only on devices you choose that have the HomeProxy certificate.' },
         ],
       },
       {
@@ -89,7 +89,7 @@ export default {
         items: [
           { icon: 'power', tone: 'ink', title: 'Keeps running when you close it', text: 'The proxy keeps working after you close the app window. On Ubuntu it runs as a system service, on Windows from the notification area.' },
           { icon: 'heal', tone: 'ink', title: 'Diagnostics and recovery', text: 'HomeProxy keeps an eye on the proxy and restarts it if something goes wrong. No terminal, no reboot.' },
-          { icon: 'qr', tone: 'ink', title: 'Guided setup', text: 'Walks you through connecting a phone, computer or TV step by step. Devices fetch the HTTPS certificate with a QR code.' },
+          { icon: 'qr', tone: 'ink', title: 'Guided setup', text: 'Walks you through connecting a phone, computer or TV step by step. There’s no certificate to install on them.' },
           { icon: 'offline', tone: 'ink', title: 'Ready for outages', text: 'Download chosen public files ahead of time and keep using them when the internet is down.' },
         ],
       },
@@ -105,7 +105,7 @@ export default {
     next: 'Next screenshot',
     items: [
       { id: 'home', title: 'Home', text: 'The big number at the top shows how much HomeProxy has saved. Below it: ads, images, cache and the address you enter on your devices.', alt: 'HomeProxy home screen: data saved, number of blocked ad servers, savings from images and cache, and the address for devices.' },
-      { id: 'guide', title: 'Connecting devices', text: 'A phone fetches the HTTPS certificate straight from HomeProxy on your home network by scanning a QR code. It doesn’t need any proxy settings for that.', alt: 'HomeProxy guide with certificate installation steps, the computer’s address and a QR code for the phone.' },
+      { id: 'guide', title: 'Connecting devices', text: 'A normal connection needs no certificate. Only if you turn on HTTPS inspection does a phone fetch one, by scanning a QR code straight from HomeProxy on your home network.', alt: 'HomeProxy guide with the computer’s address and optional certificate steps with a QR code.' },
       { id: 'settings', title: 'Connection and savings', text: 'Pick this computer’s address, let other devices in and choose how HomeProxy should save data.', alt: 'HomeProxy settings: allowing other devices, choosing the home network address and service ports.' },
       { id: 'devices', title: 'Device profiles', text: 'Give each device its own sign-in, speed limit, daily or monthly quota and time rules.', alt: 'HomeProxy profile for a device called Phone, with sign-in details, speed limits and a monthly quota.' },
     ],
@@ -157,7 +157,7 @@ export default {
     items: [
       { id: 'free', q: 'Is HomeProxy really free?', a: 'Yes. Downloading and using it is free – no subscription, no ads, no account.', donate: 'If it helps you, you can [support further development](#support).' },
       { id: 'open-source', q: 'Is it open source?', a: 'Yes. All of the source code is public on [GitHub]({repo}) licensed under the {license}. You can read it, build it yourself or report a bug.' },
-      { id: 'https', q: 'Is it safe? What about HTTPS and banking?', a: 'By default, encrypted (HTTPS) traffic passes through a tunnel HomeProxy can’t see into – it only lets the connection through, or stops it if it’s headed for an ad server. HTTPS inspection, which enables savings on encrypted sites too, has to be switched on explicitly, and each device has to trust the HomeProxy certificate. Even then, chat apps, calls and YouTube stay in the tunnel, and you can add your bank or any other site as an exception. Signed-in pages and cookies are never stored. The proxy itself is protected by a name and key.' },
+      { id: 'https', q: 'Is it safe? What about HTTPS and banking?', a: 'By default, encrypted (HTTPS) traffic passes through a tunnel HomeProxy can’t see into – it only lets the connection through, or stops it if it’s headed for an ad server. HTTPS inspection, which enables savings on encrypted sites too, has to be switched on explicitly for the devices you choose, and each of them has to trust the HomeProxy certificate. Even then, chat apps, calls and YouTube stay in the tunnel, and you can add your bank or any other site as an exception. Signed-in pages and cookies are never stored. The proxy itself is protected by a name and key.' },
       { id: 'windows', q: 'Why does Windows show a warning?', a: 'The installer isn’t signed with a publisher certificate yet, so SmartScreen doesn’t recognize it and warns about an unknown publisher. To make sure nobody has tampered with the file, compare its [checksum](#verify) with the one on the release page, then choose **More info** → **Run anyway**.' },
       { id: 'awake', q: 'Does the computer have to stay on?', a: 'Yes, for as long as devices use it to get online. If the computer is switched off or goes to sleep, devices set to use the proxy lose internet access until you turn the proxy off in their network settings. The app window itself doesn’t need to stay open.' },
       { id: 'devices', q: 'Does it work with Android, iPhone and TVs?', a: 'HomeProxy itself runs on a Windows or Ubuntu computer. Any device that lets you set a proxy can connect to it: Android phones and tablets, iPhones and iPads (in Wi‑Fi settings), computers, and Android TV or Google TV. The in-app guide goes into most detail for Android and computers. On a TV, ad blocking is what helps most. Some TVs and apps don’t offer proxy settings or ignore them.' },

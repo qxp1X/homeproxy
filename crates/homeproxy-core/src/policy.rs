@@ -133,13 +133,14 @@ pub fn resolve_profile<'a>(
     verified_username: Option<&str>,
     peer: Ipv4Addr,
 ) -> Option<&'a DeviceProfile> {
-    // An authenticated unknown/shared identity must never silently become an IP identity.
+    // Only the verified household account shares anonymous IP assignment.
+    // A personal account always selects its own profile, even on another device's IP.
     match verified_username {
-        Some(username) => settings
+        Some(username) if username != settings.proxy_username => settings
             .device_profiles
             .iter()
             .find(|profile| profile.username == username),
-        None => settings
+        _ => settings
             .device_profiles
             .iter()
             .find(|profile| profile.ips.contains(&peer)),

@@ -88,6 +88,38 @@ test("service failures are localized with actionable Ubuntu guidance in CZ and E
   assert.equal(isServiceConflict("HOMEPROXY_SERVICE:busy:x"), false);
 });
 
+test("recheck Linux operation failures translate the full recovery message", () => {
+  const guide = "Proxy je vypnutá. Opravte soubor uvedený níže. Před obnovou zkontrolujte settings.last-good.json. Záloha může být starší, obsahovat jiné heslo, zapnout proxy nebo vyžadovat novější verzi. Ve Windows ukončete HomeProxy v oznamovací oblasti a spusťte ji znovu. V Linuxu restartujte službu homeproxy.";
+  const detail = "Vybraná adresa teď není na tomto počítači dostupná. " + guide + " /synthetic/settings.json";
+  const error = "HOMEPROXY_SERVICE:operation_failed:" + detail;
+  assert.ok(translateServiceError(error, "cs", "linux").includes(detail));
+  const english = translateServiceError(error, "en", "linux");
+  assert.match(english, /address.*The proxy is off.*restart the homeproxy service.*\/synthetic\/settings.json/);
+  assert.doesNotMatch(english, /Vybraná|vypnutá/);
+});
+
+test("recheck embedded commands reject stale revisions before writing", async () => {
+  const embedded = await read("../src-tauri/src/embedded.rs");
+  for (const command of ["apply_settings", "configure_lan_and_start", "import_filter_feed", "remove_filter_feed", "rotate_proxy_password", "set_device_allowed"]) {
+    const body = embedded.split(`async fn ${command}(`)[1].split("\n}")[0];
+    const compact = body.replace(/\s+/g, "");
+    assert.ok(compact.includes(`.edit_draft(expected_revision.as_deref(),engine.${command}(`), command);
+    assert.ok(compact.includes(".await.map_err(draft_error)"), command);
+    assert.ok(!compact.includes("engine.snapshot()"), command);
+  }
+});
+
+test("Linux desktop access changes send a guarded command through the verified refresh", () => {
+  for (const [command, method] of [
+    ["rotate_proxy_password", "RotatePasswordIfCurrent"],
+    ["set_device_allowed", "SetDeviceAllowedIfCurrent"],
+  ]) {
+    const body = linuxRust.split(`async fn ${command}(`)[1].split("\n}")[0];
+    assert.ok(body.includes(`mutate(Command::${method} {`), command);
+    assert.ok(body.includes("expected_revision: require_revision(expected_revision)?"), command);
+  }
+});
+
 test("the conflict message keeps the draft and tells the user how to reload", () => {
   for (const locale of ["cs", "en"]) {
     const text = translateServiceError("HOMEPROXY_SERVICE:conflict:x", locale, "linux");
@@ -180,7 +212,7 @@ test("Linux backend is a thin service client: no Engine, no daemon start, no tra
   assert.match(linuxRust, /require_revision/);
   assert.match(libRust, /#\[cfg\(target_os = "linux"\)\]\s*\{[\s\S]*linux::run\(\);/);
   assert.match(libRust, /#\[cfg\(not\(target_os = "linux"\)\)\]\s*embedded::run\(\);/);
-  for (const name of ["get_snapshot", "set_running", "apply_settings", "configure_lan_and_start", "rotate_proxy_password", "set_device_allowed", "clear_cache", "clear_activity", "reset_transfer_stats", "hide_to_tray"]) {
+  for (const name of ["get_snapshot", "set_running", "apply_settings", "configure_lan_and_start", "rotate_proxy_password", "set_device_allowed", "set_device_inspection", "clear_cache", "clear_activity", "reset_transfer_stats", "hide_to_tray"]) {
     assert.match(linuxRust, new RegExp(`fn ${name}\\(`), name);
   }
 });

@@ -1,4 +1,4 @@
-import {parseHostRules} from "./offline-controls.js";
+import {parsePolicyDomains} from "./offline-controls.js";
 
 export interface ScheduleWindow {
   days: number[]; startMinute: number; endMinute: number; action: "deny" | "limit";
@@ -44,7 +44,7 @@ export function validProfiles(profiles:DeviceProfile[],sharedUsername:string):bo
     if(parsePrivateIps(profile.ips.join(","))===null||profile.ips.some(ip=>ips.has(ip)))return false;
     profile.ips.forEach(ip=>ips.add(ip));
     if([profile.uploadBytesPerSecond,profile.downloadBytesPerSecond].some(n=>!Number.isSafeInteger(n)||n<0||n>1e9)||[profile.dailyQuotaMib,profile.monthlyQuotaMib].some(n=>!Number.isSafeInteger(n)||n<0)||!Number.isInteger(profile.warningPercent)||profile.warningPercent<1||profile.warningPercent>100||profile.schedules.length>64)return false;
-    if([profile.allowDomains,profile.blockDomains,profile.noCacheDomains].some(r=>parseHostRules(r.join(","))===null))return false;
+    if([profile.allowDomains,profile.blockDomains,profile.noCacheDomains].some(r=>parsePolicyDomains(r.join(","))===null))return false;
     return profile.schedules.every(s=>s.days.length>0&&s.days.length<=7&&new Set(s.days).size===s.days.length&&s.days.every(n=>Number.isInteger(n)&&n>=1&&n<=7)&&[s.startMinute,s.endMinute].every(n=>Number.isInteger(n)&&n>=0&&n<=1439)&&s.startMinute!==s.endMinute&&[s.uploadBytesPerSecond,s.downloadBytesPerSecond].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=1e9));
   });
 }
@@ -75,7 +75,7 @@ export function renderProfileEditors(container: HTMLElement, profiles: DevicePro
     if(!/^\d+$/.test(raw)||!Number.isSafeInteger(Number(raw))||Number(raw)<min||Number(raw)>max)return false;
     update(Number(raw)); return true;
   });
-  const domains=(parent:HTMLElement,key:string,values:string[],update:(v:string[])=>void)=>labelInput(parent,key,values.join(", "),raw=>{const parsed=parseHostRules(raw);if(!parsed)return false;update(parsed);return true;});
+  const domains=(parent:HTMLElement,key:string,values:string[],update:(v:string[])=>void)=>labelInput(parent,key,values.join(", "),raw=>{const parsed=parsePolicyDomains(raw);if(!parsed)return false;update(parsed);return true;});
   const button=(parent:HTMLElement,key:string,action:()=>void)=>{const b=document.createElement("button");b.type="button";b.className="secondary-button";b.textContent=t(key);b.disabled=busy;b.addEventListener("click",action);parent.append(b);};
   for(const profile of profiles){
     activeOwner=profile;

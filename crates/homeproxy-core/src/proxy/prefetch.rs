@@ -71,6 +71,7 @@ impl PrefetchExecutor {
         if uri.scheme_str() == Some("https")
             && (connect_should_bypass_inspection(
                 &self.context,
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 host,
                 443,
@@ -466,6 +467,7 @@ mod tests {
             vec!["play.google.com".into(), "youtube.com".into()];
         executor.context.settings.https_bypass_hosts = vec!["play.google.com".into()];
         executor.context.settings.https_mode = crate::HttpsMode::Inspect;
+        executor.context.settings.https_device_scope = crate::HttpsDeviceScope::AllDevices;
         executor.context.settings.https_client_trust_acknowledged = true;
         for url in [
             "https://play.google.com/file",
@@ -503,6 +505,7 @@ mod tests {
         for host in ["play.google.com", "youtube.com"] {
             assert!(connect_should_bypass_inspection(
                 &executor.context,
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 host,
                 443
@@ -527,6 +530,7 @@ mod tests {
             compression_preset: crate::CompressionPreset::Off,
             adblock_mode: AdblockMode::Off,
             https_mode: HttpsMode::Inspect,
+            https_device_scope: crate::HttpsDeviceScope::AllDevices,
             https_client_trust_acknowledged: true,
             https_inspect_hosts: vec!["selected.example".into()],
             ..Settings::default()

@@ -3,6 +3,15 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createTranslator } from "../target/ui-tests/i18n.js";
 
+test("review embedded activity mutations require a usable settings file", async () => {
+  const embedded = await readFile(new URL("../src-tauri/src/embedded.rs", import.meta.url), "utf8");
+  for (const command of ["clear_activity", "reset_transfer_stats"]) {
+    const body = embedded.split(`async fn ${command}(`)[1].split("\n}")[0];
+    const guard = body.indexOf(".ensure_settings_ready()");
+    assert.ok(guard >= 0 && guard < body.indexOf(`.${command}()`));
+  }
+});
+
 const source = await readFile(new URL("./main.ts", import.meta.url), "utf8");
 const controls = source.split("function closeTransferReset(): void {")[1]
   .split('byId("activity-pause")')[0];

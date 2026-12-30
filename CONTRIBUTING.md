@@ -23,7 +23,7 @@ On Ubuntu the desktop controls a separate daemon. To run one in a private, tempo
 
 ## Checks
 
-Run these before opening a pull request; CI runs the same set:
+Run these before opening a pull request. CI runs them too, together with the website and packaging script checks:
 
 ```sh
 cargo fmt --all --check
@@ -31,10 +31,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 npm test
 npm run build
+python3 scripts/third-party-licenses.py --check
 ```
 
-Add a regression test for every bug fix. Tests that need network access, a virtual machine or a real desktop session are opt-in; do not run them against someone else's network.
+If you change a dependency, run `python3 scripts/third-party-licenses.py` and commit the updated list. Add a regression test for every bug fix. Tests that need network access, a virtual machine or a real desktop session are opt-in; do not run them against someone else's network.
 
 ## Pull requests
 
-Describe what changed and how you tested it. By contributing you agree that your contribution is licensed under the project's [GPL-3.0-or-later](LICENSE) license.
+Describe what changed and how you tested it. Changes are developed in a private working repository and published here with each release, so an accepted pull request is applied there and appears in the next sync. By contributing you agree that your contribution is licensed under the project's [Apache-2.0](LICENSE) license.

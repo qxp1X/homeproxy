@@ -4,6 +4,14 @@ import test from "node:test";
 
 import { createTranslator, translateActivityValue, translateBackendMessage } from "../target/ui-tests/i18n.js";
 
+test("review settings recovery translates the cause and preserves the location", () => {
+  const cs = "Neznámé pole v nastavení. (2:18) Proxy je vypnutá. Opravte soubor uvedený níže. Před obnovou zkontrolujte settings.last-good.json. Záloha může být starší, obsahovat jiné heslo, zapnout proxy nebo vyžadovat novější verzi. Ve Windows ukončete HomeProxy v oznamovací oblasti a spusťte ji znovu. V Linuxu restartujte službu homeproxy. /var/lib/homeproxy/settings.json";
+  assert.equal(translateBackendMessage(cs, "cs"), cs);
+  const version = cs.replace("Neznámé pole v nastavení. (2:18)", "Neznámá verze nastavení.");
+  assert.match(translateBackendMessage(version, "en"), /^Unknown settings version\. The proxy is off\./);
+  assert.equal(translateBackendMessage(cs, "en"), "Unknown settings field. (2:18) The proxy is off. Repair the file shown below. Check settings.last-good.json before restoring it. The backup may be older, contain a different password, turn on the proxy or require a newer version. On Windows, quit HomeProxy from the system tray and reopen it. On Linux, restart the homeproxy service. /var/lib/homeproxy/settings.json");
+});
+
 test("service port denials expose the same allowed ports in Czech and English notices and activity", () => {
   const cases = [
     ["CONNECT ze sítě LAN je povolený jen na porty 80, 443, 5060 a 8080.", "LAN CONNECT is allowed only to ports 80, 443, 5060 and 8080."],
@@ -27,6 +35,9 @@ test("CZ and EN guides contain the same host, device, certificate, and safety st
     "step3Copy",
     "applyAndStart",
     "setupSaving",
+    "guideAddressPending",
+    "newerEditsPending",
+    "reloadAfterWrite",
     "step4Label",
     "step4Title",
     "step4Copy",
@@ -135,4 +146,32 @@ test("busy cache clear explains logical invalidation and pending disk cleanup in
   const message = "Cache nelze změnit: Cache se právě používá. Položky jsou zneplatněné; soubory se odstraní po dokončení přenosu při dalším přístupu do cache.";
   assert.equal(translateBackendMessage(message, "cs"), message);
   assert.equal(translateBackendMessage(message, "en"), "Could not update the cache: The cache is in use. Entries are invalidated; files will be removed on the next cache access after the transfer finishes.");
+});
+
+test("every settings validation reason is translated before recovery instructions, including dotted examples", async () => {
+  const { translateServiceError } = await import("../target/ui-tests/i18n.js");
+  const core = await Promise.all(["config", "policy"].map(file =>
+    readFile(new URL(`../crates/homeproxy-core/src/${file}.rs`, import.meta.url), "utf8")));
+  const guide = core[0].match(/const RECOVERY_GUIDE: &str = "([^"]+)"/)[1];
+  const reasons = new Set([...core.join("\n").matchAll(/ConfigError::Invalid\(\s*"([^"]+)"/g)].map(match => match[1]));
+  for (const reason of ["Nečinnost tunelu musí být mezi 60 a 86400 sekundami.",
+    "Hlavní adresa musí být mezi vybranými síťovými adresami.",
+    "Limity zařízení obsahují neplatnou adresu nebo rychlost.", "HTTPS hostitelé se nesmějí opakovat."]) {
+    assert.ok(reasons.has(reason), reason);
+  }
+  for (const reason of reasons) {
+    const path = "/test/dir.with.dots/settings.json";
+    const message = `${reason} ${guide} ${path}`;
+    const english = translateBackendMessage(reason, "en");
+    assert.notEqual(english, reason);
+    const translated = translateBackendMessage(message, "en");
+    assert.ok(translated.startsWith(english + " The proxy is off."), reason);
+    assert.ok(translated.endsWith(path));
+    assert.equal(translateBackendMessage(message, "cs"), message);
+    for (const code of ["operation_failed", "invalid_config"]) {
+      const wrapped = `HOMEPROXY_SERVICE:${code}:${message}`;
+      assert.ok(translateServiceError(wrapped, "en", "linux").includes(translated));
+      assert.ok(translateServiceError(wrapped, "cs", "linux").includes(message));
+    }
+  }
 });

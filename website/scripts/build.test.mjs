@@ -138,16 +138,16 @@ test('preview server language choice mirrors the nginx rules', () => {
 
 test('license label is localized in FAQ and footer, falling back to the SPDX name', async () => {
   const labelled = structuredClone(ready);
-  labelled.license = { name: 'GPL-3.0-or-later', url: 'https://github.com/qxp1X/homeproxy/blob/main/LICENSE', label: { cs: 'GNU GPL 3.0 nebo novější', en: 'GNU GPL 3.0 or later' } };
+  labelled.license = { name: 'Apache-2.0', url: 'https://github.com/qxp1X/homeproxy/blob/main/LICENSE', label: { cs: 'Apache 2.0', en: 'Apache License 2.0' } };
   const out = path.join(temp, 'license');
   await build({ root, out, production: true, log: quiet, site: labelled });
   const cs = await readFile(path.join(out, 'cs', 'index.html'), 'utf8');
   const en = await readFile(path.join(out, 'en', 'index.html'), 'utf8');
-  assert.match(cs, /licencí GNU GPL 3\.0 nebo novější/);
-  assert.match(cs, />Licence GNU GPL 3\.0 nebo novější</);
-  assert.match(en, /licensed under the GNU GPL 3\.0 or later/);
-  assert.match(en, />License: GNU GPL 3\.0 or later</);
-  assert.doesNotMatch(cs + en, /GPL-3\.0-or-later</);
+  assert.match(cs, /licencí Apache 2\.0/);
+  assert.match(cs, />Licence Apache 2\.0</);
+  assert.match(en, /licensed under the Apache License 2\.0/);
+  assert.match(en, />License: Apache License 2\.0</);
+  assert.doesNotMatch(cs + en, /Apache-2\.0</);
 });
 
 test('Czech non-breaking spaces touch text only, never tags, attributes or code', () => {

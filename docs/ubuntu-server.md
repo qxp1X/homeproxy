@@ -52,7 +52,7 @@ homeproxy status
 
 If `listenIps` already contains addresses, it takes precedence over `listenIp`; include `"listenIps":[]` in the same patch when switching to the single-address setting. The group-restricted control socket protects administration, but any local account can use the loopback proxy without credentials; shared Ubuntu hosts with untrusted local users still need a separate access-control design before release.
 
-Configure each client to use the reported HTTP proxy address and port, and its credentials if authentication is enabled. Opening the host firewall, router setup, or client proxy setup is a separate explicit administrative choice. This is an explicit proxy: devices that do not use it are unaffected. Tunnel mode carries HTTPS but cannot inspect, compress, or cache its encrypted content. SOCKS5 always carries raw tunnels.
+Configure each client to use the reported HTTP proxy address and port, and its credentials if authentication is enabled. Opening the host firewall, router setup, or client proxy setup is a separate explicit administrative choice. This is an explicit proxy: devices that do not use it are unaffected. Tunnel mode is the default and needs no certificate on any device. It carries HTTPS but cannot inspect, compress, or cache its encrypted content. SOCKS5 always carries raw tunnels.
 
 To cache or compress supported HTTPS sites, the headless service can use HTTPS Inspect with a private authority stored under `/var/lib/homeproxy`; it never installs that authority into any trust store. Preparing the authority does not enable Inspect:
 
@@ -66,9 +66,16 @@ Compare the SHA-256 fingerprint and install trust in the certificate on each of 
 
 ```sh
 homeproxy config apply --stdin <<'JSON'
-{"httpsMode":"inspect","httpsClientTrustAcknowledged":true,"httpsInspectionScope":"allSupportedHosts","cacheEnabled":true}
+{"httpsMode":"inspect","httpsClientTrustAcknowledged":true,"httpsInspectionScope":"allSupportedHosts","httpsDeviceScope":"selectedDevices","httpsInspectThisComputer":false,"httpsInspectProfiles":["PROFILE_ID"],"cacheEnabled":true}
 JSON
+homeproxy --json devices inspection
 ```
+
+The last command shows which devices are really inspected. A patch changes only the fields it names, so keep both `httpsDeviceScope` and `httpsInspectThisComputer` in it: after an update from 1.3.0 the saved scope may still be `allDevices`.
+
+Inspection covers only the devices you choose: `httpsInspectProfiles` lists profile ids (`homeproxy --json config show` prints them under `deviceProfiles`) and `"httpsInspectThisComputer":true` adds local apps that use 127.0.0.1. A device counts only when it signs in with its own profile; an IP address or the shared household key is not enough. With nobody chosen, every connection stays a tunnel. `"httpsDeviceScope":"allDevices"` inspects everyone, which is also what an update keeps if inspection was on before 1.4.0.
+
+A selected device that keeps rejecting the certificate on different sites may move to the tunnel for good. With `allDevices`, nobody is moved automatically; such a device is only listed as `rejecting`. `homeproxy devices inspection` shows these devices, `homeproxy devices tunnel profile:ID` keeps a device in the tunnel, and `homeproxy devices inspect profile:ID` turns inspection back on. `inspect` is refused for a device that is not selected. Use `ip:ADDRESS` for a device without a profile and `this-computer` for this one. Both commands apply immediately, without a restart. With `allDevices`, `profile:ID` stays in the tunnel only while the device signs in with the username and key of that profile and sign-in is on; the shared details from `homeproxy credentials show` do not identify it, so its HTTPS may be inspected. If saved decisions cannot be read, devices use a tunnel until you run `homeproxy devices inspect all-devices`.
 
 For selected domains use `"httpsInspectionScope":"selectedHosts","httpsInspectHosts":["example.org"]`; an empty list is rejected. Saving restarts active connections. Inspect can read signed-in pages on hosts in scope; only eligible public responses are cached or compressed. Built-in video/Google exceptions and remembered client TLS failures stay tunnelled. `homeproxy --json status` reports `stats.cacheBypassReasons`, and `scripts/homeproxy-healthcheck.py` lists the most frequent ones. See [HTTPS cache and offline mode](https-offline.md) and [why HTTPS is not cached](cache-and-images.md#proč-se-https-necachuje).
 

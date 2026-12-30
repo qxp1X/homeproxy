@@ -1,11 +1,12 @@
 use std::{
     collections::HashSet,
     fs,
-    io::Write,
+    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
+use crate::https_devices::{hidden_from_older_versions, DeviceSelection, SELECTION_FILE};
 use if_addrs::get_if_addrs;
 use rand::random;
 use serde::{Deserialize, Serialize};
@@ -109,6 +110,14 @@ pub enum HttpsInspectionScope {
     AllSupportedHosts,
 }
 
+/// Which devices HTTPS inspection covers. Every other device keeps an untouched tunnel.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HttpsDeviceScope {
+    SelectedDevices,
+    AllDevices,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CacheMode {
@@ -134,6 +143,16 @@ fn default_tunnel_idle_timeout_seconds() -> u32 {
 fn legacy_https_mode() -> HttpsMode {
     HttpsMode::Inspect
 }
+/// Files without the field predate device selection, when inspection meant everyone.
+fn legacy_https_device_scope() -> HttpsDeviceScope {
+    HttpsDeviceScope::AllDevices
+}
+/// Kept beside the main file; older versions would refuse to load it with these fields.
+const DEVICE_SELECTION_FIELDS: [&str; 3] = [
+    "httpsDeviceScope",
+    "httpsInspectProfiles",
+    "httpsInspectThisComputer",
+];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -192,6 +211,13 @@ pub struct Settings {
     pub https_bypass_hosts: Vec<String>,
     #[serde(default)]
     pub https_client_trust_acknowledged: bool,
+    #[serde(default = "legacy_https_device_scope")]
+    pub https_device_scope: HttpsDeviceScope,
+    /// Profile ids; only their verified personal sign-in selects a device.
+    #[serde(default)]
+    pub https_inspect_profiles: Vec<String>,
+    #[serde(default)]
+    pub https_inspect_this_computer: bool,
     #[serde(default)]
     pub dns_mode: DnsMode,
     pub listen_ip: Option<String>,
@@ -301,6 +327,9 @@ impl Default for Settings {
             https_inspect_hosts: Vec::new(),
             https_bypass_hosts: Vec::new(),
             https_client_trust_acknowledged: false,
+            https_device_scope: HttpsDeviceScope::SelectedDevices,
+            https_inspect_profiles: Vec::new(),
+            https_inspect_this_computer: false,
             dns_mode: DnsMode::System,
             listen_ip: None,
             listen_ips: Vec::new(),
@@ -328,6 +357,17 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// A removed profile must not leave its place to a later one with the same id.
+    pub(crate) fn prune_inspected_profiles(&mut self) {
+        let mut known = self
+            .device_profiles
+            .iter()
+            .map(|profile| profile.id.as_str())
+            .collect::<HashSet<_>>();
+        self.https_inspect_profiles
+            .retain(|id| known.remove(id.as_str()));
+    }
+
     pub fn validate(&self, available_addresses: &[LanAddress]) -> Result<(), ConfigError> {
         crate::filter_feeds::validate_feeds(&self.filter_feeds).map_err(|_| {
             ConfigError::Invalid("Importované filtry jsou neplatné nebo překračují limity.")
@@ -410,6 +450,16 @@ impl Settings {
         {
             return Err(ConfigError::Invalid(
                 "Limity zařízení obsahují neplatnou adresu nebo rychlost.",
+            ));
+        }
+        if !self.listen_ips.is_empty()
+            && !self
+                .listen_ip
+                .as_ref()
+                .is_some_and(|ip| self.listen_ips.contains(ip))
+        {
+            return Err(ConfigError::Invalid(
+                "Hlavní adresa musí být mezi vybranými síťovými adresami.",
             ));
         }
         if self.listen_ips.len() > 32 {
@@ -628,7 +678,19 @@ pub struct LanAddress {
     pub ip: Ipv4Addr,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_LAN_IP: Ipv4Addr;
+}
+
 pub fn available_lan_addresses() -> Vec<LanAddress> {
+    #[cfg(test)]
+    if let Ok(ip) = TEST_LAN_IP.try_with(|ip| *ip) {
+        return vec![LanAddress {
+            interface_name: "Test LAN".into(),
+            ip,
+        }];
+    }
     let mut addresses = get_if_addrs()
         .unwrap_or_default()
         .into_iter()
@@ -655,19 +717,223 @@ pub fn is_private_lan_ip(ip: Ipv4Addr) -> bool {
     ip.is_private() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified()
 }
 
+// Pretty-printed settings can be larger than the compact control request.
+pub const MAX_SETTINGS_BYTES: usize = 1024 * 1024;
+
+fn check_settings_size(size: usize) -> Result<(), ConfigError> {
+    if size > MAX_SETTINGS_BYTES {
+        return Err(ConfigError::Invalid(
+            "Soubor nastavení překračuje limit 1 MiB.",
+        ));
+    }
+    Ok(())
+}
+
+const RECOVERY_GUIDE: &str = "Proxy je vypnutá. Opravte soubor uvedený níže. Před obnovou zkontrolujte settings.last-good.json. Záloha může být starší, obsahovat jiné heslo, zapnout proxy nebo vyžadovat novější verzi. Ve Windows ukončete HomeProxy v oznamovací oblasti a spusťte ji znovu. V Linuxu restartujte službu homeproxy.";
+
+struct RecoveryIssue {
+    retryable: bool,
+    message: String,
+}
+
+impl RecoveryIssue {
+    fn new(path: &Path, error: ConfigError) -> Self {
+        let retryable = matches!(error, ConfigError::Io(_));
+        // Do not echo arbitrary JSON keys or values into status or logs.
+        let reason = match error {
+            ConfigError::Invalid(reason) => reason.to_owned(),
+            ConfigError::Deserialize(error) => {
+                use serde_json::error::Category;
+                let reason = match error.classify() {
+                    Category::Eof => "Neúplný soubor nastavení.",
+                    Category::Syntax => "Neplatný formát JSON.",
+                    Category::Data if error.to_string().starts_with("unknown field") => {
+                        "Neznámé pole v nastavení."
+                    }
+                    Category::Data => "Neplatná hodnota v nastavení.",
+                    Category::Io => "Chyba přístupu k souboru nastavení.",
+                };
+                format!("{reason} ({}:{})", error.line(), error.column())
+            }
+            ConfigError::Io(error) => format!("Chyba přístupu k souboru nastavení. ({error})"),
+            ConfigError::Recovery(message) => return Self { message, retryable },
+        };
+        Self {
+            retryable,
+            message: format!("{reason} {RECOVERY_GUIDE} {}", path.display()),
+        }
+    }
+}
+
 pub struct SettingsStore {
     path: PathBuf,
+    recovery: std::sync::Mutex<Option<RecoveryIssue>>,
+    ready_revision: String,
+    inspection_capable: bool,
+    backup_stale: std::sync::atomic::AtomicBool,
+    device_selection_lost: std::sync::atomic::AtomicBool,
+    /// Some device must stay in the tunnel, see `InspectionDevices::exceptions`.
+    device_exceptions: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The exceptions that the saved files account for.
+    saved_exceptions: std::sync::atomic::AtomicBool,
+    /// The loaded choice says that decisions about devices were saved beside it.
+    decisions_expected: std::sync::atomic::AtomicBool,
+}
+
+/// Exceptions can change while settings are being saved, so they are read only once.
+pub(crate) struct EncodedSettings {
+    bytes: Vec<u8>,
+    exceptions: bool,
 }
 
 impl SettingsStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            recovery: Default::default(),
+            ready_revision: random::<u64>().to_string(),
+            inspection_capable: crate::HEADLESS_INSPECTION_CAPABILITY,
+            backup_stale: Default::default(),
+            device_selection_lost: Default::default(),
+            device_exceptions: Default::default(),
+            saved_exceptions: Default::default(),
+            decisions_expected: Default::default(),
+        }
+    }
+
+    pub fn open_for_engine(path: PathBuf, inspection_capable: bool) -> (Self, Settings) {
+        let mut store = Self::new(path);
+        store.inspection_capable = inspection_capable;
+        let settings = match store.load_or_create() {
+            Ok(settings) => settings,
+            Err(error) => {
+                // A stale backup could re-enable access that the owner revoked.
+                // Expose status only until the original has been repaired and reloaded.
+                *store.issue() = Some(RecoveryIssue::new(&store.path, error));
+                Settings {
+                    enabled: false,
+                    automatic_recovery: false,
+                    proxy_username: String::new(),
+                    proxy_password: String::new(),
+                    ..Settings::default()
+                }
+            }
+        };
+        (store, settings)
+    }
+
+    pub fn ensure_ready(&self) -> Result<(), ConfigError> {
+        if let Some(issue) = self.issue().as_ref() {
+            return Err(ConfigError::Recovery(issue.message.clone()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn draft_revision(&self) -> Option<&str> {
+        self.issue().is_none().then_some(&self.ready_revision)
+    }
+
+    fn issue(&self) -> std::sync::MutexGuard<'_, Option<RecoveryIssue>> {
+        self.recovery.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn retry_read(&self) -> Result<Option<Settings>, ConfigError> {
+        if !self.issue().as_ref().is_some_and(|issue| issue.retryable) {
+            return Ok(None);
+        }
+        // Never create defaults or restore a backup on a maintenance tick.
+        let issue = match self
+            .open_retry_file()
+            .and_then(|file| self.read_settings(file))
+        {
+            Ok(settings) => match settings.validate(&available_lan_addresses()) {
+                Ok(()) => return Ok(Some(settings)),
+                // An unavailable LAN address can become valid on a later tick.
+                Err(error) => {
+                    let mut issue = RecoveryIssue::new(&self.path, error);
+                    issue.retryable = true;
+                    issue
+                }
+            },
+            Err(error) => RecoveryIssue::new(&self.path, error),
+        };
+        let error = ConfigError::Recovery(issue.message.clone());
+        *self.issue() = Some(issue);
+        Err(error)
+    }
+
+    fn open_retry_file(&self) -> Result<fs::File, ConfigError> {
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(&self.path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = file.metadata()?;
+            // SAFETY: geteuid only reads the process effective UID.
+            if !metadata.is_file()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.nlink() != 1
+                || metadata.mode() & 0o077 != 0
+            {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+            }
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn finish_recovery(&self) {
+        *self.issue() = None;
+    }
+
+    fn read_settings(&self, file: fs::File) -> Result<Settings, ConfigError> {
+        let mut bytes = Vec::new();
+        file.take(MAX_SETTINGS_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        check_settings_size(bytes.len())?;
+        let mut settings: Settings =
+            serde_json::from_slice(&bytes).map_err(ConfigError::Deserialize)?;
+        if settings.version != 1 {
+            return Err(ConfigError::Invalid("Neznámá verze nastavení."));
+        }
+        let selection = DeviceSelection::load(self.directory()?);
+        // Losing the choice of devices never stops the proxy: it only narrows inspection.
+        self.device_selection_lost
+            .store(selection.is_err(), std::sync::atomic::Ordering::Relaxed);
+        let selection = selection.unwrap_or_default();
+        // "Inspect" in the main file accounts for no exceptions, whoever wrote it.
+        self.saved_exceptions.store(
+            selection.has_exceptions() && settings.https_mode == HttpsMode::Tunnel,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.decisions_expected.store(
+            selection.has_exceptions(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        selection.restore_into(&mut settings);
+        // Legacy files may expand as omitted defaults are materialized.
+        self.encode(&settings)?;
+        self.backup_valid_settings(&settings, &bytes);
+        Ok(settings)
     }
 
     pub fn load_or_create(&self) -> Result<Settings, ConfigError> {
-        match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(ConfigError::Deserialize),
+        match fs::File::open(&self.path) {
+            Ok(file) => self.read_settings(file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A missing primary beside an existing backup is not a first install.
+                if self
+                    .path
+                    .with_file_name("settings.last-good.json")
+                    .try_exists()?
+                {
+                    return Err(ConfigError::Invalid("Soubor nastavení chybí vedle zálohy."));
+                }
                 let settings = Settings::default();
                 self.save(&settings)?;
                 Ok(settings)
@@ -677,24 +943,206 @@ impl SettingsStore {
     }
 
     pub fn save(&self, settings: &Settings) -> Result<(), ConfigError> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or(ConfigError::Invalid("Nastavení nemá platný adresář."))?;
-        fs::create_dir_all(parent)?;
-        let bytes = serde_json::to_vec_pretty(settings)?;
-        let mut temporary = NamedTempFile::new_in(parent)?;
-        temporary.write_all(&bytes)?;
-        temporary.as_file_mut().sync_all()?;
-        temporary
-            .persist(&self.path)
-            .map_err(|error| ConfigError::Io(error.error))?;
+        self.save_encoded(settings, &self.encode(settings)?)
+    }
+
+    pub(crate) fn follow_device_exceptions(
+        &mut self,
+        exceptions: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.device_exceptions = exceptions;
+    }
+
+    pub(crate) fn report_missing_decisions(
+        &self,
+        devices: &crate::https_devices::InspectionDevices,
+    ) {
+        if self
+            .decisions_expected
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            devices.expect_saved_decisions();
+        }
+    }
+
+    fn exceptions(&self) -> bool {
+        self.device_exceptions
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Decisions about devices change outside of settings, but 1.3.0 reads only the main
+    /// file: it has to say tunnel as long as some device must not be inspected.
+    pub(crate) fn save_for_older_versions(&self, settings: &Settings) -> Result<(), ConfigError> {
+        let saved = self
+            .saved_exceptions
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if self.issue().is_some() || saved == self.exceptions() {
+            return Ok(());
+        }
+        self.save(settings)
+    }
+
+    /// The format every 1.x version accepts, without the choice of devices.
+    fn main_file(settings: &Settings, hidden: bool) -> Result<serde_json::Value, ConfigError> {
+        let mut value = serde_json::to_value(settings)?;
+        if let Some(fields) = value.as_object_mut() {
+            for field in DEVICE_SELECTION_FIELDS {
+                fields.remove(field);
+            }
+            if hidden {
+                fields.insert("httpsMode".into(), serde_json::json!(HttpsMode::Tunnel));
+            }
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn encode(&self, settings: &Settings) -> Result<EncodedSettings, ConfigError> {
+        // "false" needs one more byte than "true". Keep Stop persistable
+        // even at the boundary, including previously compact settings.
+        let reserve = usize::from(settings.enabled);
+        let exceptions = self.exceptions();
+        let hidden = hidden_from_older_versions(settings, exceptions);
+        let value = Self::main_file(settings, hidden)?;
+        let mut bytes = serde_json::to_vec_pretty(&value)?;
+        if bytes.len() + reserve > MAX_SETTINGS_BYTES {
+            bytes = serde_json::to_vec(&value)?;
+        }
+        if reserve > 0 && bytes.len() == MAX_SETTINGS_BYTES {
+            return Err(ConfigError::Invalid(
+                "V nastavení chybí jeden bajt pro uložení vypnutí proxy, zmenšete soubor.",
+            ));
+        }
+        check_settings_size(bytes.len() + reserve)?;
+        Ok(EncodedSettings { bytes, exceptions })
+    }
+
+    pub(crate) fn save_encoded(
+        &self,
+        settings: &Settings,
+        encoded: &EncodedSettings,
+    ) -> Result<(), ConfigError> {
+        self.ensure_ready()?;
+        let EncodedSettings { bytes, exceptions } = encoded;
+        // The choice of devices goes first. An interruption in between then leaves either
+        // the previous state or a tunnel, never inspection of a device nobody chose.
+        let selection = DeviceSelection::of(settings, *exceptions);
+        let previous = self.save_device_selection(&selection)?;
+        if let Err(error) = write_atomic(&self.path, bytes) {
+            if let Some(previous) = previous {
+                let _ = previous.save(self.directory()?);
+            }
+            return Err(error);
+        }
+        self.saved_exceptions
+            .store(*exceptions, std::sync::atomic::Ordering::Relaxed);
+        self.backup_valid_settings(settings, bytes);
         Ok(())
+    }
+
+    /// Returns the replaced selection. An unchanged one is not written, so Stop never
+    /// depends on a second file.
+    fn save_device_selection(
+        &self,
+        selection: &DeviceSelection,
+    ) -> Result<Option<DeviceSelection>, ConfigError> {
+        let directory = self.directory()?;
+        let lost = self.device_selection_lost();
+        if lost && selection.chooses_nothing() {
+            // Start, Stop or another change is no new choice: keep the file and the notice.
+            return Ok(None);
+        }
+        let previous = match DeviceSelection::load(directory) {
+            Ok(previous) if !lost => previous,
+            _ => {
+                // Keep what could not be read for its owner instead of overwriting it.
+                let file = directory.join(SELECTION_FILE);
+                match fs::rename(&file, file.with_extension("unreadable.json")) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(error.into())
+                    }
+                    _ => DeviceSelection::default(),
+                }
+            }
+        };
+        self.device_selection_lost
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if *selection == previous {
+            return Ok(None);
+        }
+        selection.save(directory)?;
+        Ok(Some(previous))
+    }
+
+    fn directory(&self) -> Result<&Path, ConfigError> {
+        self.path
+            .parent()
+            .ok_or(ConfigError::Invalid("Nastavení nemá platný adresář."))
+    }
+
+    /// The saved choice of devices could not be read, so nobody chosen there is inspected.
+    pub(crate) fn device_selection_lost(&self) -> bool {
+        self.device_selection_lost
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn backup_stale(&self) -> bool {
+        self.backup_stale.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn backup_valid_settings(&self, settings: &Settings, bytes: &[u8]) {
+        let current = self.write_backup(settings, bytes);
+        // Without a previous copy there is nothing outdated to restore by mistake.
+        let stale = !current
+            && self
+                .path
+                .with_file_name("settings.last-good.json")
+                .try_exists()
+                .unwrap_or(true);
+        self.backup_stale
+            .store(stale, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn write_backup(&self, settings: &Settings, bytes: &[u8]) -> bool {
+        if settings.validate(&available_lan_addresses()).is_err() {
+            return false;
+        }
+        // Match ConfigCheck for Inspect without creating or activating an authority.
+        if settings.https_mode == HttpsMode::Inspect
+            && (!self.inspection_capable
+                || !crate::TlsInspection::lazy(
+                    self.path.with_file_name(crate::AUTHORITY_RECORD_FILE),
+                )
+                .authority_state()
+                .prepared)
+        {
+            return false;
+        }
+        // Never report a failed primary commit after it has already succeeded.
+        let backup = self.path.with_file_name("settings.last-good.json");
+        if write_atomic(&backup, bytes).is_err() {
+            eprintln!("HomeProxy could not save settings.last-good.json");
+            return false;
+        }
+        true
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    let parent = path
+        .parent()
+        .ok_or(ConfigError::Invalid("Nastavení nemá platný adresář."))?;
+    fs::create_dir_all(parent)?;
+    let mut temporary = NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file_mut().sync_all()?;
+    temporary
+        .persist(path)
+        .map_err(|error| ConfigError::Io(error.error))?;
+    Ok(())
 }
 
 fn random_password() -> String {
@@ -730,6 +1178,8 @@ const fn default_socks5_port() -> u16 {
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("{0}")]
+    Recovery(String),
+    #[error("{0}")]
     Invalid(&'static str),
     #[error("Nastavení nelze přečíst: {0}")]
     Deserialize(#[from] serde_json::Error),
@@ -740,6 +1190,153 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recheck_legacy_exact_mebibyte_requires_room_to_persist_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        store.load_or_create().unwrap();
+        let backup = dir.path().join("settings.last-good.json");
+        let good = fs::read(&backup).unwrap();
+        for (enabled, pretty) in [(true, false), (true, true), (false, false)] {
+            let mut settings = Settings {
+                enabled,
+                lan_auth_enabled: false,
+                ..Default::default()
+            };
+            let serialize = |value: &Settings| {
+                let value = SettingsStore::main_file(value, false).unwrap();
+                if pretty {
+                    serde_json::to_vec_pretty(&value).unwrap()
+                } else {
+                    serde_json::to_vec(&value).unwrap()
+                }
+            };
+            settings
+                .proxy_username
+                .push_str(&"x".repeat(MAX_SETTINGS_BYTES - serialize(&settings).len()));
+            settings.validate(&[]).unwrap();
+            let bytes = serialize(&settings);
+            assert_eq!(bytes.len(), MAX_SETTINGS_BYTES);
+            fs::write(&path, &bytes).unwrap();
+            let (opened, loaded) = SettingsStore::open_for_engine(path.clone(), false);
+            if enabled && !pretty {
+                assert!(!loaded.enabled);
+                assert!(opened
+                    .ensure_ready()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("vypnutí"));
+                assert!(fs::read(&backup).unwrap() == good);
+            } else {
+                opened.ensure_ready().unwrap();
+                assert!(loaded == settings);
+                let mut stopped = loaded;
+                stopped.enabled = false;
+                opened.save(&stopped).unwrap();
+                assert!(!opened.load_or_create().unwrap().enabled);
+            }
+        }
+    }
+
+    #[test]
+    fn review_saved_enabled_settings_always_have_space_for_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(directory.path().join("settings.json"));
+        let mut settings = Settings {
+            enabled: true,
+            lan_auth_enabled: false,
+            ..Default::default()
+        };
+        let pretty = |settings: &Settings| {
+            serde_json::to_vec_pretty(&SettingsStore::main_file(settings, false).unwrap())
+                .unwrap()
+                .len()
+        };
+        let spare = MAX_SETTINGS_BYTES - pretty(&settings);
+        settings.proxy_username.push_str(&"x".repeat(spare));
+        assert_eq!(pretty(&settings), MAX_SETTINGS_BYTES);
+        store.save(&settings).unwrap();
+        settings.enabled = false;
+        store.save(&settings).unwrap();
+        assert!(!store.load_or_create().unwrap().enabled);
+        settings.enabled = true;
+        let compact =
+            serde_json::to_vec(&SettingsStore::main_file(&settings, false).unwrap()).unwrap();
+        let spare = MAX_SETTINGS_BYTES - compact.len();
+        settings.proxy_username.push_str(&"x".repeat(spare));
+        assert!(store.save(&settings).is_err());
+        assert!(!store.load_or_create().unwrap().enabled);
+    }
+
+    #[test]
+    fn review_inconsistent_listener_or_unprepared_inspect_preserves_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(directory.path().join("settings.json"));
+        let original = store.load_or_create().unwrap();
+        let backup = directory.path().join("settings.last-good.json");
+        let good = fs::read(&backup).unwrap();
+        for invalid in [
+            Settings {
+                listen_ip: Some("192.168.1.1".into()),
+                listen_ips: vec!["192.168.1.2".into()],
+                ..original.clone()
+            },
+            Settings {
+                https_mode: HttpsMode::Inspect,
+                https_device_scope: crate::HttpsDeviceScope::AllDevices,
+                https_client_trust_acknowledged: true,
+                https_inspect_hosts: vec!["example.org".into()],
+                ..original.clone()
+            },
+        ] {
+            fs::write(store.path(), serde_json::to_vec(&invalid).unwrap()).unwrap();
+            store.load_or_create().unwrap();
+            assert!(fs::read(&backup).unwrap() == good);
+            store.save(&invalid).unwrap();
+            assert!(fs::read(&backup).unwrap() == good);
+        }
+    }
+
+    #[test]
+    fn review_recovery_reports_safe_cause_path_and_backup_warning() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        for (input, reason) in [
+            (b"{".to_vec(), "Neúplný"),
+            (br#"{"PRIVATE_SENTINEL":1}"#.to_vec(), "Neznámé pole"),
+            (vec![b' '; MAX_SETTINGS_BYTES + 1], "1 MiB"),
+        ] {
+            fs::write(&path, input).unwrap();
+            let engine = crate::Engine::new_headless(
+                directory.path().to_owned(),
+                directory.path().join("cache"),
+            )
+            .unwrap();
+            let message = engine.ensure_settings_ready().unwrap_err().to_string();
+            assert!(message.contains(reason) && message.contains(&path.display().to_string()));
+            assert!(
+                message.contains("starší")
+                    && message.contains("Windows")
+                    && message.contains("Linux")
+            );
+            assert!(!message.contains("PRIVATE_SENTINEL"));
+        }
+    }
+
+    #[test]
+    fn oversized_settings_never_replace_the_loadable_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(directory.path().join("settings.json"));
+        let original = store.load_or_create().unwrap();
+        let oversized = Settings {
+            proxy_username: "x".repeat(1024 * 1024),
+            ..original.clone()
+        };
+        assert!(store.save(&oversized).is_err());
+        assert_eq!(store.load_or_create().unwrap(), original);
+    }
 
     #[test]
     fn tunnel_inactivity_defaults_migrate_and_persist_with_bounded_validation() {
@@ -890,6 +1487,7 @@ mod tests {
     fn inspection_scope_requires_explicit_valid_opt_in_and_trust() {
         let mut settings = Settings {
             https_mode: HttpsMode::Inspect,
+            https_device_scope: crate::HttpsDeviceScope::AllDevices,
             https_client_trust_acknowledged: true,
             ..Settings::default()
         };

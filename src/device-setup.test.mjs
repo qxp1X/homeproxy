@@ -213,7 +213,7 @@ assert.equal(rendererSource.match(/function /g).length, adapterFunctions.length)
 const harnessSource = `
   let snapshot = null;
   let tlsStatus = { prepared: true, sha256Fingerprint: "f".repeat(64) };
-  let locale = "cs", busy = false, guideSelectedIp = null;
+  let locale = "cs", busy = false, stopNeedsRefresh = false, guideSelectedIp = null;
   let deviceSetupPreferredIp = null, deviceSetupState = null, deviceSetupRenderSignature = null;
   const DEVICE_SETUP_QUIET_ZONE = 4;
   const selectedLanIps = settings => settings.listenIps;

@@ -17,8 +17,22 @@ use tempfile::NamedTempFile;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ROWS: usize = 100_000;
 const VERSION: u8 = 2;
-const CREDIT_WINDOW: u64 = 1024 * 1024;
 const MAX_IDENTITIES: usize = 1024;
+
+// Keep small quotas at the original 1 MiB exposure. For larger quotas
+// spread the monthly allowance across 31 days before sizing each window.
+fn credit_window(daily_mib: u64, monthly_mib: u64) -> u64 {
+    let monthly_share = if monthly_mib == 0 {
+        0
+    } else {
+        (monthly_mib / 31).max(1)
+    };
+    let limit = match (daily_mib, monthly_share) {
+        (0, n) | (n, 0) => n,
+        (a, b) => a.min(b),
+    };
+    (limit / 32).clamp(1, 16) * 1024 * 1024
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -322,7 +336,7 @@ impl UsageHistory {
         }
         let (day, year, month) = calendar(unix_seconds)?;
         // One lock order for checkpoint/credit purchase: writer -> state. The writer
-        // mutex is cheap for ordinary chunks; disk I/O only buys a new <=1MiB window.
+        // mutex is cheap for ordinary chunks; disk I/O only buys a new bounded window.
         let _writer =
             self.inner.checkpoint_lock.lock().map_err(|_| {
                 HistoryError::Unavailable("Zámek zápisu historie byl poškozen.".into())
@@ -361,7 +375,7 @@ impl UsageHistory {
                     .iter()
                     .filter(|((id, _), _)| id == identity)
                     .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
-                let credit = CREDIT_WINDOW
+                let credit = credit_window(daily_quota_mib, monthly_quota_mib)
                     .saturating_sub(in_flight)
                     .saturating_sub(available)
                     .min(remaining.saturating_sub(available));
@@ -1255,6 +1269,27 @@ mod durability_tests {
         (dir, history)
     }
     #[test]
+    fn review_monthly_credit_bounds_thirty_unclean_exits() {
+        let (dir, mut history) = history();
+        for day in 1..=30 {
+            history
+                .reserve("profile:tv", ts(day), 16384, 0, 512)
+                .unwrap()
+                .settle(0, 16384)
+                .unwrap();
+            drop(history);
+            history = UsageHistory::open(dir.path().join("usage.json"), 90);
+        }
+        assert_eq!(
+            history
+                .usage_at("profile:tv", ts(30))
+                .unwrap()
+                .monthly_bytes,
+            30 * MIB
+        );
+    }
+
+    #[test]
     fn persist_before_credit_and_conservative_reopen_never_reset_issued_bytes() {
         let (dir, history) = history();
         history
@@ -1403,6 +1438,66 @@ mod durability_tests {
         assert!(!history.report().healthy);
         assert_eq!(history.report().rows[0].counters.download_bytes, 0);
     }
+    #[test]
+    fn large_quota_batches_history_writes_and_bounds_crash_debt() {
+        let (dir, history) = history();
+        let timestamp = ts(1);
+        for day in (0..50).rev() {
+            for id in 0..100 {
+                history
+                    .record(
+                        &format!("profile:p{id}"),
+                        timestamp - day * 86400,
+                        UsageCounters {
+                            requests: 1,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(history.report().rows.len(), 5000);
+        let path = dir.path().join("usage.json");
+        let mut bytes = 0;
+        for _ in 0..64 {
+            let before = history.durable_write_count();
+            history
+                .reserve("profile:tv", timestamp, MIB, 512, 0)
+                .unwrap()
+                .settle(0, MIB)
+                .unwrap();
+            if history.durable_write_count() > before {
+                bytes += fs::metadata(&path).unwrap().len();
+            }
+        }
+        eprintln!(
+            "64 MiB with 5000 rows: {} writes, {bytes} bytes",
+            history.durable_write_count()
+        );
+        assert_eq!(history.durable_write_count(), 4);
+        assert!(bytes < 4 * MIB);
+        assert_eq!(
+            history
+                .usage_at("profile:tv", timestamp)
+                .unwrap()
+                .daily_bytes,
+            64 * MIB
+        );
+        history
+            .reserve("profile:tv", timestamp, 1, 512, 0)
+            .unwrap()
+            .settle(0, 1)
+            .unwrap();
+        let reopened = UsageHistory::open(&path, 90);
+        assert_eq!(
+            reopened
+                .usage_at("profile:tv", timestamp)
+                .unwrap()
+                .daily_bytes,
+            80 * MIB
+        );
+    }
+
     #[test]
     fn four_mib_in_sixteen_kib_chunks_requires_four_durable_window_writes() {
         let (_dir, history) = history();

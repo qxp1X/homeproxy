@@ -138,6 +138,7 @@ mod tests {
     fn selected_hosts_keep_exact_and_label_bounded_wildcards() {
         let mut settings = Settings {
             https_mode: HttpsMode::Inspect,
+            https_device_scope: crate::HttpsDeviceScope::AllDevices,
             https_client_trust_acknowledged: true,
             https_inspect_hosts: vec!["example.com".into(), "*.assets.example".into()],
             https_bypass_hosts: vec!["private.assets.example".into(), "*.excluded.example".into()],

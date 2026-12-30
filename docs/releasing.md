@@ -7,7 +7,7 @@ díky stabilním názvům souborů.
 | Soubor | Obsah |
 |---|---|
 | `HomeProxy-Setup-x64.exe` | Windows NSIS instalátor (bez podpisu, pokud chybí secret níže) |
-| `HomeProxy-Ubuntu-amd64.tar.gz` | složka `HomeProxy-Ubuntu-amd64/`: oba `.deb`, `install.sh`, `SHA256SUMS` |
+| `HomeProxy-Ubuntu-amd64.tar.gz` | složka `HomeProxy-Ubuntu-amd64/`: oba `.deb`, `install.sh`, `SHA256SUMS`, `LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSES.txt` |
 | `HomeProxy_<verze>_x64-setup.exe`, `homeproxy_<verze>_amd64.deb`, `homeproxy-desktop_<verze>_amd64.deb` | verzované kopie |
 | `SHA256SUMS.txt` | SHA-256 všech výše uvedených souborů |
 
@@ -19,17 +19,24 @@ Tělo vydání se generuje ze šablony [`.github/release-notes.md`](../.github/r
    `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json` a závislost
    `homeproxy (= <verze>)` v `src-tauri/tauri.linux.conf.json`. Kontrola:
    `bash scripts/package-release-assets.sh check-version`.
+   Po změně závislostí obnov seznam licencí: `cargo fetch --locked && python3 scripts/third-party-licenses.py`.
 2. Lokální gate (hostované Actions mohou být blokované): `cargo fmt --all --check`,
-   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+   `python3 scripts/third-party-licenses.py --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`,
    `cargo test --workspace --locked`, `npm test`, `npm run build`,
    `bash scripts/test-linux-package-scripts.sh`, `bash scripts/test-linux-install-bundle.sh`.
 3. Volitelně zkušební běh: **Actions → Release → Run workflow** na `main` vytvoří
    nebo aktualizuje **koncept** (draft) `v<verze>`; z jiné větve, nebo když tag už ukazuje
    jinam, workflow skončí chybou. Zveřejněné vydání se nikdy nepřepisuje.
-4. Po merge do `main` vytvoř a pushni tag na commit v `main`:
+4. Uprav `CHANGELOG.md` a v `.github/release-notes.md` část „What's new“ a „Before updating“ pro novou verzi. Šablona se jinak
+   použije s texty minulého vydání. V `release.yml` nastav `PREVIOUS_VERSION` a `PREVIOUS_SHA256` na poslední veřejnou verzi.
+5. Po merge a synchronizaci počkej, až workflow **CI** skončí zeleně na přesně tom commitu ve veřejném `main`, který
+   dostane tag. Release workflow na CI nečeká a testy sám nespouští. Kontrola:
+   `gh run list --repo qxp1X/homeproxy --workflow ci.yml --commit <SHA>`. Když CI spadne nebo neproběhne, tag nevytvářej.
+6. Teprve pak vytvoř a pushni tag na tento commit:
    `git tag -a v<verze> -m "HomeProxy <verze>" && git push origin v<verze>`.
    Workflow ověří, že tag odpovídá verzi ve všech manifestech a leží na `origin/main`,
-   postaví Ubuntu (na `ubuntu-22.04`, glibc ≤ 2.35) i Windows (`windows-latest`) a vydání
+   postaví Ubuntu (na `ubuntu-22.04`, glibc ≤ 2.35) i Windows (`windows-latest`). Instalátor potom vyzkouší na čistém Windows
+   (`scripts/test-windows-installer.ps1`: aktualizace z minulé verze, návrat, odinstalace) a teprve pak vydání
    zveřejní jako **latest** (verze s `-` jako prerelease).
 
 Lokální sestavení Ubuntu assetů stejně jako v CI:

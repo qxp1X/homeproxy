@@ -8,6 +8,8 @@ async fn digest_retry_activity_tracks_recovery_and_preserves_rejections() {
         "valid",
         "missing",
         "invalid",
+        "expired-invalid",
+        "expired",
         "denied",
         "prior-error",
         "upstream-error",
@@ -62,9 +64,9 @@ async fn digest_retry_activity_tracks_recovery_and_preserves_rejections() {
                 rustls::RootCertStore::empty(),
             )
             .unwrap(),
-            inspection_bypass: InspectionBypass::default(),
         };
         let denied_challenge = context.auth.challenge(&Method::CONNECT, &authority);
+        let expired_challenge = context.auth.challenge_at(&Method::CONNECT, &authority, 1);
         let tasks = context.tasks.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -114,7 +116,9 @@ async fn digest_retry_activity_tracks_recovery_and_preserves_rejections() {
         );
 
         if scenario != "missing" {
-            let challenge = if scenario == "denied" {
+            let challenge = if scenario.starts_with("expired") {
+                &expired_challenge
+            } else if scenario == "denied" {
                 &denied_challenge
             } else {
                 &challenge_headers
@@ -126,7 +130,7 @@ async fn digest_retry_activity_tracks_recovery_and_preserves_rejections() {
                 .split('"')
                 .next()
                 .unwrap();
-            let password = if scenario == "invalid" {
+            let password = if scenario.ends_with("invalid") {
                 "wrong-password"
             } else {
                 "fixture-only-password"
@@ -152,7 +156,11 @@ async fn digest_retry_activity_tracks_recovery_and_preserves_rejections() {
             let response =
                 String::from_utf8(headers_with_timeout(&mut client, response_timeout).await)
                     .unwrap();
-            if matches!(scenario, "invalid" | "denied") {
+            if matches!(
+                scenario,
+                "invalid" | "denied" | "expired" | "expired-invalid"
+            ) {
+                assert_eq!(response.contains("stale=true"), scenario == "expired");
                 assert!(
                     response.starts_with("HTTP/1.1 407"),
                     "{scenario}: {response}"
@@ -234,7 +242,9 @@ async fn digest_retry_activity_tracks_recovery_and_preserves_rejections() {
         assert!(activity.upload_bytes > 0 && activity.download_bytes > 0);
         let expected = match scenario {
             "valid" => None,
-            "missing" | "invalid" => Some("authentication-required"),
+            "missing" | "invalid" | "expired" | "expired-invalid" => {
+                Some("authentication-required")
+            }
             "denied" => Some("device-denied"),
             "prior-error" => Some("HTTP-connection-failed"),
             "upstream-error" => Some("K hostiteli se nepodařilo připojit."),
@@ -250,7 +260,10 @@ async fn digest_retry_activity_tracks_recovery_and_preserves_rejections() {
             },
             "{scenario}"
         );
-        if matches!(scenario, "missing" | "invalid" | "denied") {
+        if matches!(
+            scenario,
+            "missing" | "invalid" | "denied" | "expired" | "expired-invalid"
+        ) {
             assert_eq!(snapshot.authenticated_external_requests, 0, "{scenario}");
             assert_eq!(snapshot.connect_tunnels, 0, "{scenario}");
         }
@@ -414,6 +427,7 @@ async fn plain_ws_and_inspected_wss_upgrade_relay_frames_and_cancel() {
                 } else {
                     HttpsMode::Tunnel
                 },
+                https_device_scope: crate::HttpsDeviceScope::AllDevices,
                 cache_enabled: true,
                 https_client_trust_acknowledged: true,
                 https_inspect_hosts: vec!["127.0.0.1".into()],

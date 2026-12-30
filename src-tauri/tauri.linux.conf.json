@@ -15,8 +15,13 @@
       "deb": {
         "desktopTemplate": "linux/homeproxy.desktop",
         "depends": [
-          "homeproxy (= 1.3.0)"
-        ]
+          "homeproxy (= 1.4.0)"
+        ],
+        "files": {
+          "/usr/share/doc/homeproxy-desktop/copyright": "../LICENSE",
+          "/usr/share/doc/homeproxy-desktop/NOTICE": "../NOTICE",
+          "/usr/share/doc/homeproxy-desktop/THIRD-PARTY-LICENSES.txt": "../THIRD-PARTY-LICENSES.txt"
+        }
       }
     }
   }

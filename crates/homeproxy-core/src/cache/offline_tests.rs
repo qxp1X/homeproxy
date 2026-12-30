@@ -532,6 +532,7 @@ async fn real_https_warm_revalidate_restart_offline_and_authority_mismatch() {
     ));
     let configuration = Settings {
         https_mode: HttpsMode::Inspect,
+        https_device_scope: crate::HttpsDeviceScope::AllDevices,
         https_client_trust_acknowledged: true,
         https_inspect_hosts: vec!["127.0.0.1".into()],
         ..settings(CacheMode::Online)
@@ -681,6 +682,7 @@ async fn inspected_https_unrelated_writer_during_304_preserves_verified_hit_and_
     let handle = spawn_proxy_with_listeners(
         Settings {
             https_mode: HttpsMode::Inspect,
+            https_device_scope: crate::HttpsDeviceScope::AllDevices,
             https_client_trust_acknowledged: true,
             https_inspect_hosts: vec!["localhost".into()],
             ..settings(CacheMode::Online)
@@ -951,6 +953,7 @@ async fn real_tls_sni_mismatch_is_rejected_before_any_origin_accept() {
     let stats = Arc::new(Stats::default());
     let configuration = Settings {
         https_mode: HttpsMode::Inspect,
+        https_device_scope: crate::HttpsDeviceScope::AllDevices,
         https_client_trust_acknowledged: true,
         https_inspect_hosts: vec!["127.0.0.1".into()],
         ..Settings::default()
@@ -1104,6 +1107,7 @@ async fn explicit_stale_if_error_never_masks_origin_tls_failure() {
     let configuration = Settings {
         cache_enabled: true,
         https_mode: HttpsMode::Inspect,
+        https_device_scope: crate::HttpsDeviceScope::AllDevices,
         https_client_trust_acknowledged: true,
         https_inspect_hosts: vec!["127.0.0.1".into()],
         ..Settings::default()

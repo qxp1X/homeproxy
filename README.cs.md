@@ -2,7 +2,9 @@
 
 **Klidná domácí proxy pro celou domácnost.** HomeProxy běží na jednom počítači doma a telefony, notebooky i televize ze stejné sítě přes něj chodí na internet. Blokuje reklamy, ukládá vhodný veřejný obsah a umí zmenšit obrázky, takže domácnost spotřebuje méně dat. Vidíte, co které zařízení dělá, a můžete ho omezit nebo zablokovat.
 
-HomeProxy je zdarma a s otevřeným zdrojovým kódem. [English](README.md) · [Web](https://homeproxy.thetasigma.io)
+HomeProxy je zdarma a s otevřeným zdrojovým kódem. Celý zdrojový kód je na <https://github.com/qxp1X/homeproxy>. Na vývoji HomeProxy se podílí AI: Grok Bot, orchestrátor T3 a programovací agenti.
+
+[English](README.md) · [Web](https://homeproxy.thetasigma.io) · [Změny](CHANGELOG.md)
 
 ## Stažení
 
@@ -25,9 +27,11 @@ cd HomeProxy-Ubuntu-amd64
 
 Instalátor ověří kontrolní součty a nainstaluje dva balíčky: systémovou službu `homeproxy` a aplikaci `homeproxy-desktop`. Služba běží dál i po zavření okna.
 
+**Aktualizace z 1.3.0:** nainstalujte novou verzi přes stávající, nastavení zůstane. Máte-li zapnutou kontrolu HTTPS, zůstane na všech zařízeních, dokud si nevyberete jinak. Před aktualizací si přečtěte [změny](CHANGELOG.md).
+
 ## Připojení zařízení
 
-Otevřete HomeProxy, zapněte proxy pro domácí síť a projděte průvodce **Jak začít**. Ukáže adresu, port, jméno a přístupový klíč, které zadáte v nastavení proxy (na telefonu a televizi u Wi-Fi), a QR kód pro instalaci certifikátu HomeProxy, pokud zapnete kontrolu HTTPS. Přihlášení je ve výchozím stavu povinné a kterékoli zařízení můžete v aplikaci zablokovat.
+Otevřete HomeProxy, zapněte proxy pro domácí síť a projděte průvodce **Jak začít**. Ukáže adresu, port, jméno a přístupový klíč, které zadáte v nastavení proxy (na telefonu a televizi u Wi-Fi). **Certifikát se na žádné zařízení instalovat nemusí.** Chce ho jen volitelná kontrola HTTPS; když ji zapnete, průvodce přidá QR kód k certifikátu. Přihlášení je ve výchozím stavu povinné a kterékoli zařízení můžete v aplikaci zablokovat.
 
 Počítač s HomeProxy musí zůstat zapnutý a nesmí usnout. Na videu se neušetří a stránky, kde jste přihlášení (třeba internetové bankovnictví), cookies ani jiný soukromý obsah se nikdy neukládají.
 
@@ -38,11 +42,11 @@ Počítač s HomeProxy musí zůstat zapnutý a nesmí usnout. Na videu se neuš
 - **Zmenšování obrázků** pro úsporu mobilních nebo měřených dat.
 - **Přehled provozu** s dnešní úsporou a aktivitou jednotlivých zařízení.
 - **Pravidla pro zařízení**: zablokování, datové limity a časová pravidla.
-- **Volitelná kontrola HTTPS** jen pro weby, které vyberete. Je vypnutá, dokud nepřipravíte certifikát HomeProxy a nedůvěřujete mu na každém zařízení; chatovací aplikace, hovory a YouTube jdou vždy šifrovaným tunelem a další weby, třeba banku, přidáte mezi výjimky.
+- **Volitelná kontrola HTTPS** jen pro zařízení a weby, které vyberete, pro úsporu dat i na šifrovaných webech. Ve výchozím stavu je vypnutá a blokování, limity i přehled provozu fungují bez ní. Na každém kontrolovaném zařízení chce certifikát HomeProxy; chatovací aplikace, hovory a YouTube jdou vždy šifrovaným tunelem a další weby, třeba banku, přidáte mezi výjimky.
 - **Příprava offline** vybraných veřejných stránek a souborů.
 - **Diagnostika a automatická obnova** bez terminálu.
 
-Nic se nikam neodesílá: HomeProxy nemá telemetrii, účet ani cloudovou službu.
+HomeProxy nemá telemetrii, účet ani cloudovou službu. Používá DNS vašeho systému, pokud si v Nastavení nezvolíte šifrované DNS od Cloudflare. Volitelný DNS filtr pro místní síť je ve výchozím stavu vypnutý; když ho zapnete, posílá dotazy nešifrovaně na nastavený DNS server, ve výchozím stavu `1.1.1.1:53` (Cloudflare).
 
 ## Dokumentace
 
@@ -65,4 +69,4 @@ HomeProxy je zdarma. Pokud vám šetří data nebo nervy, můžete jeho vývoj p
 
 ## Bezpečnost a licence
 
-Zranitelnosti prosím hlaste neveřejně podle [SECURITY.md](SECURITY.md). HomeProxy je licencován pod [GNU General Public License v3.0 nebo novější](LICENSE).
+Zranitelnosti prosím hlaste neveřejně podle [SECURITY.md](SECURITY.md). Od verze 1.4.0 je HomeProxy pod licencí [Apache License 2.0](LICENSE), viz také [NOTICE](NOTICE) a [licence třetích stran](THIRD-PARTY-LICENSES.txt). Verze 1.3.0 zůstává pod GPL-3.0-or-later.

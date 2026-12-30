@@ -2,7 +2,7 @@ use super::tests::test_tls_inspection;
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const IO_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[tokio::test(start_paused = true)]
 async fn origin_only_trailer_progress_at_global_capacity_is_not_restart_evidence() {
@@ -691,6 +691,7 @@ async fn start_inspected_with_cache(
         Settings {
             tunnel_idle_timeout_seconds: 1,
             https_mode: HttpsMode::Inspect,
+            https_device_scope: crate::HttpsDeviceScope::AllDevices,
             https_client_trust_acknowledged: true,
             https_inspect_hosts: vec!["127.0.0.1".into()],
             cache_enabled,
@@ -1146,7 +1147,7 @@ async fn websocket_idle_expiration_preserves_frames_and_releases_upgrade_capacit
     fixture.stop().await;
 }
 
-fn untrusting_client_config() -> Arc<rustls::ClientConfig> {
+pub(super) fn untrusting_client_config() -> Arc<rustls::ClientConfig> {
     Arc::new(
         rustls::ClientConfig::builder()
             .with_root_certificates(rustls::RootCertStore::empty())
@@ -1154,7 +1155,11 @@ fn untrusting_client_config() -> Arc<rustls::ClientConfig> {
     )
 }
 
-async fn assert_next_connect_tunnels(proxy_port: u16, origin: &TcpListener, origin_port: u16) {
+pub(super) async fn assert_next_connect_tunnels(
+    proxy_port: u16,
+    origin: &TcpListener,
+    origin_port: u16,
+) {
     let mut tunnel = connect_through_host(proxy_port, origin, origin_port).await;
     let (mut upstream, _) = timeout(IO_TIMEOUT, origin.accept()).await.unwrap().unwrap();
     tunnel.write_all(b"opaque-client-bytes").await.unwrap();
@@ -1166,7 +1171,7 @@ async fn assert_next_connect_tunnels(proxy_port: u16, origin: &TcpListener, orig
     assert_eq!(&received, b"opaque-client-bytes");
 }
 
-async fn connect_through_host(
+pub(super) async fn connect_through_host(
     proxy_port: u16,
     origin: &TcpListener,
     origin_port: u16,
@@ -1195,7 +1200,7 @@ async fn connect_through_host(
     stream
 }
 
-async fn wait_for_close(stream: &mut TcpStream) {
+pub(super) async fn wait_for_close(stream: &mut TcpStream) {
     let mut sink = [0u8; 4096];
     loop {
         match timeout(HEADER_READ_TIMEOUT + IO_TIMEOUT, stream.read(&mut sink))
@@ -1224,6 +1229,7 @@ async fn only_clients_that_saw_our_certificate_get_the_fail_open_tunnel() {
         Settings {
             cache_enabled: false,
             https_mode: HttpsMode::Inspect,
+            https_device_scope: crate::HttpsDeviceScope::AllDevices,
             https_inspection_scope: crate::HttpsInspectionScope::AllSupportedHosts,
             https_client_trust_acknowledged: true,
             ..Settings::default()

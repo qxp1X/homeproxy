@@ -4,7 +4,7 @@ HomeProxy handles household traffic, proxy passwords and, when you enable it, a 
 
 ## Reporting
 
-Use GitHub's private vulnerability reporting: **Security → Report a vulnerability** on <https://github.com/qxp1X/homeproxy>. Do not open a public issue for a vulnerability.
+Use GitHub's private vulnerability reporting: **Security → [Report a vulnerability](https://github.com/qxp1X/homeproxy/security/advisories/new)** on <https://github.com/qxp1X/homeproxy>. Do not open a public issue for a vulnerability.
 
 Include the HomeProxy version, platform (Windows or Ubuntu), the affected component and steps to reproduce. Do not include real proxy passwords, certificate private keys, browsing history or diagnostic exports from other people's networks.
 

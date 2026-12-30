@@ -61,6 +61,8 @@ install -Dm755 "$binary_dir/homeproxy" "$stage/usr/bin/homeproxy"
 install -Dm644 packaging/linux/homeproxy.service "$stage/usr/lib/systemd/system/homeproxy.service"
 install -Dm644 docs/ubuntu-server.md "$stage/usr/share/doc/homeproxy/ubuntu-server.md"
 install -Dm644 LICENSE "$stage/usr/share/doc/homeproxy/copyright"
+install -Dm644 NOTICE "$stage/usr/share/doc/homeproxy/NOTICE"
+install -Dm644 THIRD-PARTY-LICENSES.txt "$stage/usr/share/doc/homeproxy/THIRD-PARTY-LICENSES.txt"
 for script in postinst prerm postrm; do
   install -m755 "packaging/linux/$script" "$stage/DEBIAN/$script"
 done

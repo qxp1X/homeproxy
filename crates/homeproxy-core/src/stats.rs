@@ -1620,6 +1620,19 @@ impl Stats {
                 runtime
                     .history
                     .set_retention_days(settings.history_retention_days)?;
+            } else if runtime.settings.device_profiles.iter().any(|old| {
+                let tighter = |before, after| after != 0 && (before == 0 || after < before);
+                settings
+                    .device_profiles
+                    .iter()
+                    .find(|new| new.id == old.id)
+                    .is_none_or(|new| {
+                        tighter(old.daily_quota_mib, new.daily_quota_mib)
+                            || tighter(old.monthly_quota_mib, new.monthly_quota_mib)
+                    })
+            }) {
+                // Refund unused credit before a smaller limit becomes durable.
+                runtime.history.checkpoint()?;
             }
             runtime.settings = settings.clone();
             if let Ok(mut buckets) = self.profile_buckets.lock() {
@@ -2146,6 +2159,69 @@ mod quota_status_tests {
     fn settings() -> crate::config::Settings {
         crate::config::Settings { device_profiles: vec![serde_json::from_value(serde_json::json!({"id":"tv","name":"TV","username":"television","password":"0123456789abcdef","dailyQuotaMib":1,"monthlyQuotaMib":2,"warningPercent":80})).unwrap()], ..Default::default() }
     }
+    #[test]
+    fn review_quota_reduction_refunds_durable_credit_before_crash() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.json");
+        let stats = Stats::default();
+        let mut settings = settings();
+        settings.device_profiles[0].daily_quota_mib = 512;
+        settings.device_profiles[0].monthly_quota_mib = 0;
+        stats.configure_history(path.clone(), &settings).unwrap();
+        let peer = "192.168.1.20".parse().unwrap();
+        let id = stats.begin_activity(peer, peer);
+        stats.bind_principal(id, peer, Some("television")).unwrap();
+        stats
+            .reserve_transfer(id, peer, 1024)
+            .unwrap()
+            .unwrap()
+            .settle(0, 1024)
+            .unwrap();
+        settings.device_profiles[0].daily_quota_mib = 8;
+        stats.configure_history(path.clone(), &settings).unwrap();
+        drop(stats);
+        let reopened = Stats::default();
+        reopened.configure_history(path, &settings).unwrap();
+        assert_eq!(reopened.quota_statuses()[0].daily_bytes, 1024);
+    }
+
+    #[test]
+    fn shared_login_keeps_ip_profile_and_charges_its_quota() {
+        let directory = tempfile::tempdir().unwrap();
+        let stats = Stats::default();
+        let mut settings = settings();
+        settings.device_profiles[0].ips = vec!["192.168.1.20".parse().unwrap()];
+        settings.device_profiles[0].block_domains = vec!["blocked.test".into()];
+        settings.device_profiles[0].download_bytes_per_second = 4096;
+        stats
+            .configure_history(directory.path().join("usage.json"), &settings)
+            .unwrap();
+        let peer = "192.168.1.20".parse().unwrap();
+        let id = stats.begin_activity(peer, peer);
+        assert_eq!(
+            stats
+                .bind_principal(id, peer, Some(&settings.proxy_username))
+                .unwrap()
+                .as_deref(),
+            Some("tv")
+        );
+        assert!(!stats.policy_decision(id, "blocked.test").allowed);
+        assert_eq!(
+            stats
+                .policy_decision(id, "allowed.test")
+                .download_bytes_per_second,
+            4096
+        );
+        stats
+            .reserve_transfer(id, peer, 1024)
+            .unwrap()
+            .unwrap()
+            .settle(0, 1024)
+            .unwrap();
+        assert_eq!(stats.quota_statuses()[0].daily_bytes, 1024);
+        assert!(stats.bind_principal(id, peer, Some("television")).is_err());
+    }
+
     #[test]
     fn transfer_reset_preserves_history_quota_and_in_flight_reservation() {
         let directory = tempfile::tempdir().unwrap();

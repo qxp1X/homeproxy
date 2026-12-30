@@ -23,6 +23,12 @@ const NONCE_PAYLOAD_BYTES: usize = 8 + NONCE_RANDOM_BYTES + 1 + NONCE_AUTHORITY_
 const NONCE_BYTES: usize = NONCE_PAYLOAD_BYTES + NONCE_MAC_BYTES;
 const NONCE_COUNT_WINDOW_BITS: u32 = u64::BITS;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AuthError {
+    Invalid,
+    Stale,
+}
+
 pub struct DigestAuth {
     nonce_key: [u8; NONCE_KEY_BYTES],
     state: Mutex<AuthState>,
@@ -87,7 +93,15 @@ impl Default for DigestAuth {
 
 impl DigestAuth {
     pub fn challenge(&self, method: &Method, request_uri: &str) -> String {
-        let issued_at = unix_timestamp();
+        self.challenge_at(method, request_uri, unix_timestamp())
+    }
+
+    pub(super) fn challenge_at(
+        &self,
+        method: &Method,
+        request_uri: &str,
+        issued_at: u64,
+    ) -> String {
         let random = random::<[u8; NONCE_RANDOM_BYTES]>();
         let challenge_authority = request_authority(method, request_uri);
         let mut nonce = Vec::with_capacity(NONCE_BYTES);
@@ -108,17 +122,22 @@ impl DigestAuth {
         &self,
         request: &Request<B>,
         settings: &crate::config::Settings,
-    ) -> Option<String> {
-        let value = request.headers().get(PROXY_AUTHORIZATION)?.to_str().ok()?;
-        let parameters = parse_digest(value)?;
-        let username = parameters.get("username")?;
+    ) -> Result<String, AuthError> {
+        let parameters = request
+            .headers()
+            .get(PROXY_AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_digest)
+            .ok_or(AuthError::Invalid)?;
+        let username = parameters.get("username").ok_or(AuthError::Invalid)?;
         let password = if username == &settings.proxy_username {
             &settings.proxy_password
         } else {
             &settings
                 .device_profiles
                 .iter()
-                .find(|p| &p.username == username)?
+                .find(|p| &p.username == username)
+                .ok_or(AuthError::Invalid)?
                 .password
         };
         self.verify_parameters(
@@ -127,8 +146,8 @@ impl DigestAuth {
             username,
             password,
             &parameters,
-        )
-        .then(|| username.clone())
+        )?;
+        Ok(username.clone())
     }
 
     fn verify_parameters(
@@ -138,7 +157,7 @@ impl DigestAuth {
         username: &str,
         password: &str,
         parameters: &HashMap<String, String>,
-    ) -> bool {
+    ) -> Result<(), AuthError> {
         let required = |key: &str| parameters.get(key).map(String::as_str);
         let (
             Some(received_username),
@@ -160,7 +179,7 @@ impl DigestAuth {
             required("cnonce"),
         )
         else {
-            return false;
+            return Err(AuthError::Invalid);
         };
         let algorithm = parameters
             .get("algorithm")
@@ -172,10 +191,10 @@ impl DigestAuth {
             } else if algorithm.eq_ignore_ascii_case("SHA-256") {
                 (64, sha256_hex)
             } else {
-                return false;
+                return Err(AuthError::Invalid);
             };
         let Some(uri_match) = digest_uri_match(method, request_uri, uri) else {
-            return false;
+            return Err(AuthError::Invalid);
         };
         if received_username != username
             || realm != REALM
@@ -185,17 +204,31 @@ impl DigestAuth {
             || client_nonce.is_empty()
             || client_nonce.len() > 128
         {
-            return false;
+            return Err(AuthError::Invalid);
         }
         let Ok(count) = u32::from_str_radix(nonce_count, 16) else {
-            return false;
+            return Err(AuthError::Invalid);
         };
         if count == 0 {
-            return false;
+            return Err(AuthError::Invalid);
         }
-        let Some(verified_nonce) = self.verify_nonce(nonce) else {
-            return false;
+        let ha1 = digest(format!("{username}:{REALM}:{password}").as_bytes());
+        let ha2 = digest(format!("{method}:{uri}").as_bytes());
+        let expected =
+            digest(format!("{ha1}:{nonce}:{nonce_count}:{client_nonce}:auth:{ha2}").as_bytes());
+        let Ok(received) = hex::decode(response) else {
+            return Err(AuthError::Invalid);
         };
+        let Ok(expected) = hex::decode(expected) else {
+            return Err(AuthError::Invalid);
+        };
+        if received.ct_eq(&expected).unwrap_u8() != 1 {
+            return Err(AuthError::Invalid);
+        }
+
+        // A previous process key or another HTTP origin requires a fresh
+        // challenge. Only a client that proved the password may get stale.
+        let verified_nonce = self.verify_nonce(nonce)?;
         if uri_match == DigestUriMatch::OriginForm
             && !nonce_authority_matches(
                 verified_nonce.challenge_authority.as_ref(),
@@ -203,36 +236,22 @@ impl DigestAuth {
                 request_uri,
             )
         {
-            return false;
-        }
-
-        let ha1 = digest(format!("{username}:{REALM}:{password}").as_bytes());
-        let ha2 = digest(format!("{method}:{uri}").as_bytes());
-        let expected =
-            digest(format!("{ha1}:{nonce}:{nonce_count}:{client_nonce}:auth:{ha2}").as_bytes());
-        let Ok(received) = hex::decode(response) else {
-            return false;
-        };
-        let Ok(expected) = hex::decode(expected) else {
-            return false;
-        };
-        if received.ct_eq(&expected).unwrap_u8() != 1 {
-            return false;
+            return Err(AuthError::Stale);
         }
 
         let replay_key = format!("{username}\0{client_nonce}");
         let Ok(mut state) = self.state.lock() else {
-            return false;
+            return Err(AuthError::Invalid);
         };
         let now = unix_timestamp();
         if verified_nonce.expires_at < now {
-            return false;
+            return Err(AuthError::Stale);
         }
         state
             .nonces
             .retain(|_, nonce_state| nonce_state.expires_at >= now);
         if !state.nonces.contains_key(nonce) && state.nonces.len() >= MAX_REPLAY_NONCES {
-            return false;
+            return Err(AuthError::Invalid);
         }
         let nonce_state = state
             .nonces
@@ -244,28 +263,31 @@ impl DigestAuth {
         if !nonce_state.count_windows.contains_key(&replay_key)
             && nonce_state.count_windows.len() >= MAX_CLIENT_NONCES_PER_NONCE
         {
-            return false;
+            return Err(AuthError::Stale);
         }
         nonce_state
             .count_windows
             .entry(replay_key)
             .or_default()
             .accept(count)
+            .then_some(())
+            .ok_or(AuthError::Invalid)
     }
 
-    fn verify_nonce(&self, nonce: &str) -> Option<VerifiedNonce> {
+    fn verify_nonce(&self, nonce: &str) -> Result<VerifiedNonce, AuthError> {
         if nonce.len() != NONCE_BYTES * 2
             || !nonce
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
         {
-            return None;
+            return Err(AuthError::Invalid);
         }
-        let decoded = hex::decode(nonce).ok()?;
-        let issued_at = u64::from_be_bytes(decoded[..8].try_into().ok()?);
+        let decoded = hex::decode(nonce).map_err(|_| AuthError::Invalid)?;
+        let issued_at =
+            u64::from_be_bytes(decoded[..8].try_into().map_err(|_| AuthError::Invalid)?);
         let authority_present = decoded[8 + NONCE_RANDOM_BYTES];
         if authority_present > 1 {
-            return None;
+            return Err(AuthError::Invalid);
         }
         let authority_start = 8 + NONCE_RANDOM_BYTES + 1;
         let authority_end = authority_start + NONCE_AUTHORITY_BYTES;
@@ -277,13 +299,14 @@ impl DigestAuth {
         let (payload, received_mac) = decoded.split_at(NONCE_PAYLOAD_BYTES);
         self.nonce_authenticator(payload)
             .verify_slice(received_mac)
-            .ok()?;
+            .map_err(|_| AuthError::Stale)?;
 
         let now = unix_timestamp();
-        if issued_at > now || now - issued_at > NONCE_LIFETIME.as_secs() {
-            return None;
+        // Classify expiration only after verifying the response digest.
+        if issued_at > now {
+            return Err(AuthError::Invalid);
         }
-        Some(VerifiedNonce {
+        Ok(VerifiedNonce {
             expires_at: issued_at.saturating_add(NONCE_LIFETIME.as_secs()),
             challenge_authority,
         })
@@ -505,8 +528,12 @@ mod tests {
             "Digest username=\"{username}\", realm=\"{REALM}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\", algorithm=SHA-256, qop=auth, nc={nc}, cnonce=\"{cnonce}\""
         ))
         .unwrap();
-        assert!(auth.verify_parameters(&Method::CONNECT, uri, username, password, &parameters));
-        assert!(!auth.verify_parameters(&Method::CONNECT, uri, username, password, &parameters));
+        assert!(auth
+            .verify_parameters(&Method::CONNECT, uri, username, password, &parameters)
+            .is_ok());
+        assert!(auth
+            .verify_parameters(&Method::CONNECT, uri, username, password, &parameters)
+            .is_err());
     }
 
     #[test]
@@ -532,7 +559,9 @@ mod tests {
             "Digest username=\"{username}\", realm=\"{REALM}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\", algorithm=MD5, qop=auth, nc={nc}, cnonce=\"{cnonce}\""
         ))
         .unwrap();
-        assert!(auth.verify_parameters(&Method::GET, uri, username, password, &parameters));
+        assert!(auth
+            .verify_parameters(&Method::GET, uri, username, password, &parameters)
+            .is_ok());
     }
 
     #[test]
@@ -559,20 +588,18 @@ mod tests {
             "Digest username=\"{username}\", realm=\"{REALM}\", nonce=\"{nonce}\", uri=\"{digest_uri}\", response=\"{response}\", algorithm=MD5, qop=auth, nc={nc}, cnonce=\"{cnonce}\""
         ))
         .unwrap();
-        assert!(!auth.verify_parameters(
-            &Method::GET,
-            "http://different.example/",
-            username,
-            password,
-            &parameters
-        ));
-        assert!(auth.verify_parameters(
-            &Method::GET,
-            absolute_uri,
-            username,
-            password,
-            &parameters
-        ));
+        assert!(auth
+            .verify_parameters(
+                &Method::GET,
+                "http://different.example/",
+                username,
+                password,
+                &parameters
+            )
+            .is_err());
+        assert!(auth
+            .verify_parameters(&Method::GET, absolute_uri, username, password, &parameters)
+            .is_ok());
     }
 
     #[test]
@@ -599,7 +626,9 @@ mod tests {
                 &nonce_count,
                 client_nonce,
             );
-            assert!(auth.verify_parameters(&method, uri, username, password, &parameters));
+            assert!(auth
+                .verify_parameters(&method, uri, username, password, &parameters)
+                .is_ok());
         }
     }
 
@@ -621,13 +650,15 @@ mod tests {
             "00000001",
             client_nonce,
         );
-        assert!(auth.verify_parameters(
-            &Method::GET,
-            "http://example.com/first",
-            username,
-            password,
-            &first,
-        ));
+        assert!(auth
+            .verify_parameters(
+                &Method::GET,
+                "http://example.com/first",
+                username,
+                password,
+                &first,
+            )
+            .is_ok());
 
         let second = sha256_parameters(
             &Method::GET,
@@ -638,20 +669,24 @@ mod tests {
             "00000002",
             client_nonce,
         );
-        assert!(!auth.verify_parameters(
-            &Method::GET,
-            "http://different.example/second?x=1",
-            username,
-            password,
-            &second,
-        ));
-        assert!(auth.verify_parameters(
-            &Method::GET,
-            "http://example.com/second?x=1",
-            username,
-            password,
-            &second,
-        ));
+        assert!(auth
+            .verify_parameters(
+                &Method::GET,
+                "http://different.example/second?x=1",
+                username,
+                password,
+                &second,
+            )
+            .is_err());
+        assert!(auth
+            .verify_parameters(
+                &Method::GET,
+                "http://example.com/second?x=1",
+                username,
+                password,
+                &second,
+            )
+            .is_ok());
     }
 
     #[test]
@@ -682,9 +717,15 @@ mod tests {
             client_nonce,
         );
 
-        assert!(auth.verify_parameters(&Method::GET, uri, username, password, &second));
-        assert!(auth.verify_parameters(&Method::GET, uri, username, password, &first));
-        assert!(!auth.verify_parameters(&Method::GET, uri, username, password, &first));
+        assert!(auth
+            .verify_parameters(&Method::GET, uri, username, password, &second)
+            .is_ok());
+        assert!(auth
+            .verify_parameters(&Method::GET, uri, username, password, &first)
+            .is_ok());
+        assert!(auth
+            .verify_parameters(&Method::GET, uri, username, password, &first)
+            .is_err());
     }
 
     #[test]
@@ -708,7 +749,9 @@ mod tests {
                 &nonce_count,
                 client_nonce,
             );
-            assert!(auth.verify_parameters(&Method::GET, uri, username, password, &parameters,));
+            assert!(auth
+                .verify_parameters(&Method::GET, uri, username, password, &parameters,)
+                .is_ok());
         }
         assert_eq!(auth.state.lock().unwrap().nonces.len(), 1);
     }
@@ -732,7 +775,69 @@ mod tests {
         let parameters =
             sha256_parameters(&Method::GET, uri, nonce, username, password, nc, cnonce);
 
-        assert!(auth.verify_parameters(&Method::GET, uri, username, password, &parameters));
+        assert!(auth
+            .verify_parameters(&Method::GET, uri, username, password, &parameters)
+            .is_ok());
+    }
+
+    #[test]
+    fn review_origin_change_and_restart_require_valid_digest_for_stale() {
+        let auth = DigestAuth::default();
+        let restarted = DigestAuth::default();
+        let first = "http://first.test/path";
+        let challenge = auth.challenge(&Method::GET, first);
+        let nonce = nonce_from_challenge(&challenge);
+        for (verifier, target) in [(&auth, "http://second.test/path"), (&restarted, first)] {
+            for (password, expected) in [("wrong", AuthError::Invalid), ("right", AuthError::Stale)]
+            {
+                let parameters = sha256_parameters(
+                    &Method::GET,
+                    "/path",
+                    nonce,
+                    "user",
+                    password,
+                    "00000001",
+                    "client",
+                );
+                assert_eq!(
+                    verifier.verify_parameters(&Method::GET, target, "user", "right", &parameters),
+                    Err(expected)
+                );
+            }
+            assert!(verifier.state.lock().unwrap().nonces.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_new_client_nonce_at_capacity_is_stale() {
+        let auth = DigestAuth::default();
+        let uri = "http://example.org/";
+        let challenge = auth.challenge(&Method::GET, uri);
+        let nonce = nonce_from_challenge(&challenge);
+        let verify = |client: usize, password: &str| {
+            let parameters = sha256_parameters(
+                &Method::GET,
+                uri,
+                nonce,
+                "user",
+                password,
+                "00000001",
+                &client.to_string(),
+            );
+            auth.verify_parameters(&Method::GET, uri, "user", "fixture", &parameters)
+        };
+        for client in 0..MAX_CLIENT_NONCES_PER_NONCE {
+            verify(client, "fixture").unwrap();
+        }
+        assert_eq!(verify(0, "fixture"), Err(AuthError::Invalid));
+        assert_eq!(
+            verify(MAX_CLIENT_NONCES_PER_NONCE, "wrong"),
+            Err(AuthError::Invalid)
+        );
+        assert_eq!(
+            verify(MAX_CLIENT_NONCES_PER_NONCE, "fixture"),
+            Err(AuthError::Stale)
+        );
     }
 
     #[test]
@@ -756,7 +861,9 @@ mod tests {
                 "00000001",
                 client_nonce,
             );
-            assert!(auth.verify_parameters(&Method::GET, &uri, username, password, &parameters));
+            assert!(auth
+                .verify_parameters(&Method::GET, &uri, username, password, &parameters)
+                .is_ok());
             if first.is_none() {
                 first = Some((uri, nonce));
             }
@@ -774,13 +881,15 @@ mod tests {
             "00000001",
             client_nonce,
         );
-        assert!(!auth.verify_parameters(
-            &Method::GET,
-            overflow_uri,
-            username,
-            password,
-            &overflow_parameters
-        ));
+        assert!(auth
+            .verify_parameters(
+                &Method::GET,
+                overflow_uri,
+                username,
+                password,
+                &overflow_parameters
+            )
+            .is_err());
         assert_eq!(auth.state.lock().unwrap().nonces.len(), MAX_REPLAY_NONCES);
 
         let (first_uri, first_nonce) = first.unwrap();
@@ -793,13 +902,15 @@ mod tests {
             "00000002",
             client_nonce,
         );
-        assert!(auth.verify_parameters(
-            &Method::GET,
-            &first_uri,
-            username,
-            password,
-            &next_parameters
-        ));
+        assert!(auth
+            .verify_parameters(
+                &Method::GET,
+                &first_uri,
+                username,
+                password,
+                &next_parameters
+            )
+            .is_ok());
     }
 }
 
@@ -880,15 +991,15 @@ mod profile_tests {
             .body(())
             .unwrap();
         assert_eq!(
-            auth.authenticate(&request, &settings).as_deref(),
+            auth.authenticate(&request, &settings).ok().as_deref(),
             Some(username)
         );
-        assert!(auth.authenticate(&request, &settings).is_none());
+        assert!(auth.authenticate(&request, &settings).is_err());
         let unverified = Request::builder()
             .uri(uri)
             .header(PROXY_AUTHORIZATION, "Digest username=\"phone_user\"")
             .body(())
             .unwrap();
-        assert!(auth.authenticate(&unverified, &settings).is_none());
+        assert!(auth.authenticate(&unverified, &settings).is_err());
     }
 }

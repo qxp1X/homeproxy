@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 use clap::Parser;
 use homeproxy_control::{
-    read_frame, write_response, Command, ControlError, Request, Response, MAX_FRAME, VERSION,
+    read_frame, write_response, Command, ControlError, Request, Response, VERSION,
 };
 use homeproxy_core::{
     available_lan_addresses, CertificateFormat, Engine, EngineError, FilterFeed, HttpsMode,
@@ -57,8 +57,15 @@ impl ControlState {
     }
 
     async fn snapshot(&self, secrets: bool) -> Result<Value, ControlError> {
-        let mut value =
-            serde_json::to_value(self.engine.snapshot().await).map_err(internal_error)?;
+        let snapshot = self.engine.snapshot().await;
+        // Never attach a writable revision to placeholders, even if recovery
+        // completed between snapshot capture and serialization.
+        let revision = if snapshot.revision.is_some() {
+            self.revision()
+        } else {
+            "recovery".to_owned()
+        };
+        let mut value = serde_json::to_value(snapshot).map_err(internal_error)?;
         if !secrets {
             if let Some(settings) = value["settings"].as_object_mut() {
                 settings.remove("proxyPassword");
@@ -66,7 +73,7 @@ impl ControlState {
             }
             redact_secrets(&mut value);
         }
-        value["revision"] = json!(self.revision());
+        value["revision"] = json!(revision);
         value["platform"] = json!("linux");
         value["serviceVersion"] = json!(env!("CARGO_PKG_VERSION"));
         value["supportsHttpsInspection"] = json!(self.engine.https_inspection_capability());
@@ -101,6 +108,15 @@ impl ControlState {
     }
 
     async fn dispatch(&mut self, command: Command) -> Result<Value, ControlError> {
+        if !matches!(
+            command,
+            Command::Status
+                | Command::DesktopSnapshot
+                | Command::ExportDiagnostics
+                | Command::DiagnosticsStatus
+        ) {
+            self.engine.ensure_settings_ready().map_err(engine_error)?;
+        }
         match command {
             Command::ExportDiagnostics => return Ok(self.engine.diagnostics().export()),
             Command::DiagnosticsStatus => return Ok(self.engine.diagnostics().status()),
@@ -323,11 +339,36 @@ impl ControlState {
                 .rotate_proxy_password()
                 .await
                 .map_err(engine_error)?,
+            Command::RotatePasswordIfCurrent { expected_revision } => {
+                self.check_revision(&expected_revision)?;
+                self.engine
+                    .rotate_proxy_password()
+                    .await
+                    .map_err(engine_error)?;
+            }
             Command::SetDeviceAllowed { ip, allowed } => self
                 .engine
                 .set_device_allowed(ip, allowed)
                 .await
                 .map_err(engine_error)?,
+            Command::SetDeviceAllowedIfCurrent {
+                ip,
+                allowed,
+                expected_revision,
+            } => {
+                self.check_revision(&expected_revision)?;
+                self.engine
+                    .set_device_allowed(ip, allowed)
+                    .await
+                    .map_err(engine_error)?;
+            }
+            Command::SetDeviceInspection { device, inspect } => {
+                self.engine
+                    .set_device_inspection(&device, inspect)
+                    .await
+                    .map_err(engine_error)?;
+                return self.snapshot(false).await;
+            }
             Command::ClearCache => {
                 self.engine.clear_cache().await.map_err(engine_error)?;
                 return self.snapshot(false).await;
@@ -392,17 +433,6 @@ fn history_summary(report: Option<homeproxy_core::HistoryReport>, limit: usize) 
 fn validate_settings(engine: &Engine, settings: &Settings) -> Result<(), ControlError> {
     if settings.https_mode == HttpsMode::Inspect && !engine.https_inspection_capability() {
         return Err(engine_error(EngineError::InspectionUnsupported));
-    }
-    if !settings.listen_ips.is_empty()
-        && !settings
-            .listen_ip
-            .as_ref()
-            .is_some_and(|ip| settings.listen_ips.contains(ip))
-    {
-        return Err(ControlError::new(
-            "invalid_config",
-            "listenIp must be one of listenIps",
-        ));
     }
     settings
         .validate(&available_lan_addresses())
@@ -503,7 +533,17 @@ fn lock_directory(directory: &Path) -> io::Result<File> {
 
 fn check_settings_file(directory: &Path) -> io::Result<()> {
     match fs::symlink_metadata(directory.join("settings.json")) {
-        Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.uid() != effective_uid() || metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 || metadata.len() > MAX_FRAME as u64 => Err(io::Error::other("Unsafe settings file: require owned regular file, mode 0600, no links, at most 256 KiB")),
+        Ok(metadata)
+            if !metadata.is_file()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != effective_uid()
+                || metadata.nlink() != 1
+                || metadata.mode() & 0o077 != 0 =>
+        {
+            Err(io::Error::other(
+                "Unsafe settings file: require owned regular file, mode 0600, no links",
+            ))
+        }
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -710,6 +750,335 @@ pub async fn run(options: Options, shutdown: impl Future<Output = ()>) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn restarted_status(root: &Path) -> Value {
+        // Socket paths are limited to about 107 bytes, which a long TMPDIR can exceed.
+        let control = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = control.path().join("run/control.sock");
+        let options = Options {
+            state_dir: root.join("state"),
+            cache_dir: root.join("cache"),
+            socket: socket.clone(),
+            shared_socket: false,
+            foreground: true,
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let daemon = tokio::spawn(run(options, async {
+            let _ = stopped.await;
+        }));
+        for _ in 0..200 {
+            if socket.exists() || daemon.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let status = homeproxy_control::call(&socket, Command::Status).await;
+        if status
+            .as_ref()
+            .is_ok_and(|value| value["lastError"].is_string())
+        {
+            assert!(homeproxy_control::call(&socket, Command::ConfigCheck)
+                .await
+                .is_err());
+            assert!(homeproxy_control::call(&socket, Command::Credentials)
+                .await
+                .is_err());
+        }
+        let _ = stop.send(());
+        daemon.await.unwrap().unwrap();
+        status.unwrap()
+    }
+
+    #[tokio::test]
+    async fn large_import_survives_service_restart() {
+        let root = tempfile::tempdir().unwrap();
+        prepare_directory(&root.path().join("cache"), 0o700).unwrap();
+        let engine =
+            Engine::new_headless(root.path().join("state"), root.path().join("cache")).unwrap();
+        let domains = (0..10_000)
+            .map(|i| format!("d{i:05}.test.home"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        engine
+            .import_filter_feed(FilterFeed::parse("large", &domains).unwrap())
+            .await
+            .unwrap();
+        engine.shutdown().await;
+        drop(engine);
+        assert!(
+            fs::metadata(root.path().join("state/settings.json"))
+                .unwrap()
+                .len()
+                > 256 * 1024
+        );
+        let status = restarted_status(root.path()).await;
+        assert_eq!(
+            status["settings"]["filterFeeds"][0]["domainsSortedExact"]
+                .as_array()
+                .unwrap()
+                .len(),
+            10_000
+        );
+    }
+
+    #[tokio::test]
+    async fn review_oversized_private_settings_keep_control_available() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        prepare_directory(&state, 0o700).unwrap();
+        let path = state.join("settings.json");
+        let size = homeproxy_core::MAX_SETTINGS_BYTES + 1;
+        fs::write(&path, vec![b' '; size]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(check_settings_file(&state).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let status = restarted_status(root.path()).await;
+        assert_eq!(status["running"], false);
+        assert!(status["lastError"]
+            .as_str()
+            .unwrap()
+            .contains("settings.json"));
+        assert_eq!(fs::metadata(path).unwrap().len(), size as u64);
+    }
+
+    #[tokio::test]
+    async fn unreadable_settings_keep_control_available_without_running_proxy() {
+        for bytes in [b"{".as_slice(), br#"{"futureOption":true}"#] {
+            let root = tempfile::tempdir().unwrap();
+            let state = root.path().join("state");
+            prepare_directory(&state, 0o700).unwrap();
+            let path = state.join("settings.json");
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let status = restarted_status(root.path()).await;
+            assert_eq!(status["running"], false);
+            assert!(status["lastError"]
+                .as_str()
+                .unwrap()
+                .contains("settings.json"));
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn recheck_recovery_rejects_stale_form_and_keeps_both_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state");
+        prepare_directory(&dir, 0o700).unwrap();
+        let path = dir.join("settings.json");
+        fs::create_dir(&path).unwrap();
+        let engine =
+            Arc::new(Engine::new_headless(dir.clone(), root.path().join("cache")).unwrap());
+        let mut control = ControlState {
+            engine: engine.clone(),
+            generation: 0,
+            instance: "test".into(),
+        };
+        let draft = control.dispatch(Command::DesktopSnapshot).await.unwrap();
+        let stale = draft["revision"].as_str().unwrap().to_owned();
+        fs::rename(&path, dir.join("unavailable")).unwrap();
+        let recovered = Settings {
+            proxy_port: 38101,
+            listen_ip: Some("192.168.1.3".into()),
+            listen_ips: vec!["192.168.1.3".into()],
+            cache_enabled: true,
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec_pretty(&recovered).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        tokio::select! {
+            _ = engine.run_periodic_maintenance() => panic!("unexpected shutdown"),
+            _ = async { while engine.ensure_settings_ready().is_err() { tokio::task::yield_now().await; } } => {}
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("settings were not recovered"),
+        }
+        let current = control.dispatch(Command::DesktopSnapshot).await.unwrap();
+        assert_eq!(current["settings"]["listenIp"], "192.168.1.3");
+        assert_eq!(current["settings"]["cacheEnabled"], true);
+        let mut edited = draft["settings"].clone();
+        edited["proxyUsername"] = json!("fixture");
+        edited["proxyPassword"] = json!("fixture-password-16");
+        edited["proxyPort"] = json!(38102);
+        parse_settings(&engine, edited.clone()).unwrap();
+        for command in [
+            Command::ApplySettings {
+                settings: edited.clone(),
+                expected_revision: stale.clone(),
+            },
+            Command::ConfigureLan {
+                settings: edited.clone(),
+                expected_revision: stale.clone(),
+                listen_ip: "192.168.1.2".into(),
+                cache_enabled: false,
+            },
+        ] {
+            assert!(
+                matches!(control.dispatch(command).await, Err(error) if error.code == "conflict")
+            );
+            assert!(fs::read(&path).unwrap() == bytes);
+            assert!(fs::read(dir.join("settings.last-good.json")).unwrap() == bytes);
+        }
+        assert_ne!(current["revision"], draft["revision"]);
+        control
+            .dispatch(Command::ApplySettings {
+                settings: edited,
+                expected_revision: current["revision"].as_str().unwrap().to_owned(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(engine.snapshot().await.settings.proxy_port, 38102);
+    }
+
+    #[tokio::test]
+    async fn corrected_quota_preserves_the_primary_address_in_both_settings_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state");
+        let engine =
+            Arc::new(Engine::new_headless(dir.clone(), root.path().join("cache")).unwrap());
+        let mut control = ControlState {
+            engine,
+            generation: 0,
+            instance: "test".into(),
+        };
+        let mut settings = control.snapshot(true).await.unwrap()["settings"].clone();
+        settings["listenIp"] = json!("192.168.1.3");
+        settings["listenIps"] = json!(["192.168.1.3"]);
+        settings["deviceProfiles"] = json!([{
+            "id": "tv", "name": "TV", "username": "television",
+            "password": "x".repeat(24), "dailyQuotaMib": 8
+        }]);
+        let check_files = |quota: u64| {
+            for name in ["settings.json", "settings.last-good.json"] {
+                let bytes = fs::read(dir.join(name)).unwrap();
+                let stored: Settings = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(stored.listen_ip.as_deref(), Some("192.168.1.3"));
+                assert_eq!(stored.listen_ips, ["192.168.1.3"]);
+                assert_eq!(stored.device_profiles[0].daily_quota_mib, quota);
+                assert!(!stored.lan_enabled);
+            }
+        };
+        // Keep LAN off: a rejected guide command must never reach listener startup.
+        for quota in [8, -1, 17] {
+            settings["deviceProfiles"][0]["dailyQuotaMib"] = json!(quota);
+            let expected_revision = control.revision();
+            if quota < 0 {
+                let before = fs::read(dir.join("settings.json")).unwrap();
+                let result = control
+                    .dispatch(Command::ConfigureLan {
+                        settings: settings.clone(),
+                        expected_revision: expected_revision.clone(),
+                        listen_ip: "192.168.1.2".into(),
+                        cache_enabled: false,
+                    })
+                    .await;
+                assert!(matches!(result, Err(error) if error.code == "invalid_config"));
+                assert_eq!(control.revision(), expected_revision);
+                assert!(fs::read(dir.join("settings.json")).unwrap() == before);
+                assert!(fs::read(dir.join("settings.last-good.json")).unwrap() == before);
+                check_files(8);
+            } else {
+                control
+                    .dispatch(Command::ApplySettings {
+                        settings: settings.clone(),
+                        expected_revision,
+                    })
+                    .await
+                    .unwrap();
+                check_files(quota as u64);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_access_changes_only_advance_the_expected_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state");
+        let engine =
+            Arc::new(Engine::new_headless(dir.clone(), root.path().join("cache")).unwrap());
+        let mut control = ControlState {
+            engine,
+            generation: 1,
+            instance: "test".into(),
+        };
+        let local = available_lan_addresses();
+        let ip = (1..=254)
+            .map(|n| std::net::Ipv4Addr::new(192, 168, 50, n))
+            .find(|ip| !local.iter().any(|address| address.ip == *ip))
+            .unwrap();
+        for rotate in [true, false] {
+            let command = |expected_revision| {
+                if rotate {
+                    Command::RotatePasswordIfCurrent { expected_revision }
+                } else {
+                    Command::SetDeviceAllowedIfCurrent {
+                        ip: ip.to_string(),
+                        allowed: false,
+                        expected_revision,
+                    }
+                }
+            };
+            let before = control.engine.snapshot().await.settings;
+            let revision = control.revision();
+            let primary = dir.join("settings.json");
+            let backup = dir.join("settings.last-good.json");
+            let bytes = fs::read(&primary).unwrap();
+            let rejected = control.dispatch(command("test:0".into())).await;
+            assert!(matches!(rejected, Err(error) if error.code == "conflict"));
+            assert_eq!(control.revision(), revision);
+            assert!(fs::read(&primary).unwrap() == bytes);
+            assert!(fs::read(&backup).unwrap() == bytes);
+            let result = control.dispatch(command(revision.clone())).await.unwrap();
+            assert_ne!(control.revision(), revision);
+            assert_eq!(result["revision"], control.revision());
+            let after = control.engine.snapshot().await.settings;
+            if rotate {
+                assert!(after.proxy_password != before.proxy_password);
+            } else {
+                assert!(after.denied_client_ips.contains(&ip));
+                assert!(after.proxy_password == before.proxy_password);
+            }
+            for path in [primary, backup] {
+                // The choice of inspected devices is stored beside this file.
+                let saved = Settings {
+                    https_device_scope: after.https_device_scope,
+                    ..serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+                };
+                assert!(saved == after);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_access_write_keeps_the_revision_for_one_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state");
+        let engine =
+            Arc::new(Engine::new_headless(dir.clone(), root.path().join("cache")).unwrap());
+        let mut control = ControlState {
+            engine,
+            generation: 1,
+            instance: "test".into(),
+        };
+        let path = dir.join("settings.json");
+        let saved = dir.join("settings.blocked");
+        let before = control.engine.snapshot().await.settings;
+        let expected_revision = control.revision();
+        fs::rename(&path, &saved).unwrap();
+        fs::create_dir(&path).unwrap();
+        let rotate = || Command::RotatePasswordIfCurrent {
+            expected_revision: expected_revision.clone(),
+        };
+        let failed = control.dispatch(rotate()).await;
+        assert!(matches!(failed, Err(error) if error.code == "operation_failed"));
+        assert_eq!(control.revision(), expected_revision);
+        assert!(control.engine.snapshot().await.settings == before);
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&saved, &path).unwrap();
+        control.dispatch(rotate()).await.unwrap();
+        let repeated = control.dispatch(rotate()).await;
+        assert!(matches!(repeated, Err(error) if error.code == "conflict"));
+        assert!(control.engine.snapshot().await.settings.proxy_password != before.proxy_password);
+    }
 
     #[tokio::test]
     async fn transfer_reset_returns_only_stats_without_changing_revision_or_settings() {

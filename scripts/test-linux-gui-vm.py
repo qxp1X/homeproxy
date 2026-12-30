@@ -378,6 +378,9 @@ def main():
         passed('Invalid native proxy port is rejected without changing daemon configuration')
 
         require(not cli('tls', 'status')['prepared'], 'Fresh installation unexpectedly has a prepared CA')
+        # Certificate controls appear with the choice of inspection.
+        gui.select('#https-mode', 'inspect')
+        gui.select('#https-device-scope', 'allDevices')
         gui.click('#prepare-tls')
         wait_for('native CA preparation persisted in service', lambda: cli('tls', 'status')['prepared'])
         require(cli('status')['settings']['httpsMode'] == 'tunnel', 'CA preparation enabled Inspect')

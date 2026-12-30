@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+use crate::https_devices::InspectionDevices;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose, PublicKeyData,
@@ -73,6 +74,7 @@ struct AuthorityProvider {
     record_path: PathBuf,
     /// `None` uses the platform roots; tests supply fixed roots.
     fixed_roots: Option<RootCertStore>,
+    devices: InspectionDevices,
     active: OnceLock<Arc<TlsInspectionInner>>,
     prepared: OnceLock<CertificateDer<'static>>,
     transition: Mutex<()>,
@@ -123,6 +125,7 @@ impl TlsInspection {
     fn lazy_with_roots(record_path: PathBuf, fixed_roots: Option<RootCertStore>) -> Self {
         Self {
             provider: Arc::new(AuthorityProvider {
+                devices: InspectionDevices::new(record_path.parent()),
                 record_path,
                 fixed_roots,
                 active: OnceLock::new(),
@@ -130,6 +133,10 @@ impl TlsInspection {
                 transition: Mutex::new(()),
             }),
         }
+    }
+
+    pub(crate) fn devices(&self) -> &InspectionDevices {
+        &self.provider.devices
     }
 
     fn available(&self) -> Result<&Arc<TlsInspectionInner>, TlsInspectionError> {

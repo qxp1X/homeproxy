@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { cacheBypassReasonLabel, createTranslator, persistLocale, resolveLocale, translateBackendMessage as translateCoreMessage, translateActivityValue, translateServiceError, type Locale } from "./i18n";
+import { cacheBypassReasonLabel, createTranslator, isServiceConflict, STOP_PERSISTENCE_MESSAGE, persistLocale, resolveLocale, translateBackendMessage as translateCoreMessage, translateActivityValue, translateServiceError, type Locale } from "./i18n";
 import {
   availableGuideSelection as availableGuideSelectionFor,
   canLimitDevice,
@@ -30,8 +30,9 @@ import {
   type CacheSnapshotInfo,
   type CacheValidation,
 } from "./cache-controls";
+import { guardPresses, ignoreHeldEnter } from "./press-guard";
 import { detectHostPlatform, loadSnapshotWhenReady } from "./snapshot";
-import { parseHostRules, showInspectHostEditor, validateOfflineInputs, type OfflineSettings, type OfflineRaw } from "./offline-controls";
+import { parsePolicyDomains, showInspectHostEditor, validateOfflineInputs, type OfflineSettings, type OfflineRaw } from "./offline-controls";
 import {createProfile,renderProfileEditors,validProfiles,type PolicySettings} from "./profile-controls";
 import {preparationInput,preparationReason,escapePreparationText,updatePreparationJobs,type PreparationStatus,type PreparationJobRenderState} from "./offline-preparation";
 import {
@@ -50,6 +51,9 @@ import {
   type PhoneSetupBlocker,
   type PhoneSetupState,
 } from "./device-setup";
+import { deviceActions, deviceChoiceSignature, deviceChoiceWarning, deviceName, deviceUsername, exceptedProfiles, isDeviceChosen,
+  otherDevicesInspected, profileKey, pruneInspectedProfiles, relevantDeviceStatuses, sharedLoginNote, type DeviceAction,
+  selectsDevices, THIS_COMPUTER, UNDECIDED_DEVICES, toggleInspectedDevice, type HttpsDeviceScope, type HttpsDeviceStatus } from "./https-devices";
 import { diagnosticStateKey, parseDiagnosticsStatus, parseDiagnosticExport, diagnosticExportErrorKey,
   type DiagnosticsStatus, type DiagnosticExport } from "./diagnostics";
 import { aboutVersions, PROJECT_SOURCE, PROJECT_WEBSITE } from "./about";
@@ -163,11 +167,15 @@ interface AppSnapshot {
   cache?: CacheSnapshotInfo;
   listenerError: ListenerBindFailure | null;
   tlsInspectionReady: boolean;
-  /** Linux service only: optimistic-concurrency token echoed back as expectedRevision. */
+  /** settings.last-good.json still holds older settings, possibly revoked access. */
+  settingsBackupStale?: boolean;
+  /** Draft token echoed back as expectedRevision. Recovery placeholders cannot be saved. */
   revision?: string;
   platform?: "linux";
   serviceVersion?: string;
   supportsHttpsInspection?: boolean;
+  httpsDevices?: HttpsDeviceStatus[];
+  httpsDeviceSelectionLost?: boolean;
   httpsAuthority?: { capability: boolean; prepared: boolean; sha256Fingerprint?: string | null };
 }
 
@@ -192,7 +200,7 @@ if (!app) throw new Error(t("rootMissing"));
 
 app.innerHTML = `
   <div class="app-shell">
-    <header class="topbar">
+    <header id="service-panel" class="topbar">
       <div class="brand" aria-label="${t("brandAria")}">
         <span class="brand-mark" aria-hidden="true"></span>
         <span>${t("brand")}</span>
@@ -208,8 +216,9 @@ app.innerHTML = `
       </div>
       <button id="hide-to-tray" class="text-action" type="button" title="${t("trayHint")}"${isLinux ? " hidden" : ""}>${t("hideToTray")}</button>
       <button id="service-toggle" class="service-toggle" type="button" aria-pressed="false">
-        <span class="status-dot" aria-hidden="true"></span>
-        <span id="service-label">${t("loading")}</span>
+        <span class="service-state"><span class="status-dot" aria-hidden="true"></span><span id="service-label">${t("loading")}</span></span>
+        ${(["loading", "working", "serviceOn", "serviceOff", "diagnosticsUnavailable"] as const).map((key) =>
+          `<span class="service-state service-size" aria-hidden="true"><span class="status-dot"></span><span>${t(key)}</span></span>`).join("")}
       </button>
     </header>
 
@@ -412,6 +421,7 @@ app.innerHTML = `
           <label class="field-label" for="proxy-password">${t("accessKey")}</label>
           <div class="copy-field"><input id="proxy-password" type="password" maxlength="128" autocomplete="new-password" spellcheck="false" /><button id="reveal-password" type="button">${t("show")}</button><button type="button" data-copy="proxy-password">${t("copy")}</button></div>
           <p class="field-help">${t("credentialRules")}</p>
+          <p id="shared-login-note" class="access-warning" role="status" hidden></p>
           <button id="rotate-password" class="secondary-button" type="button">${t("newKey")}</button>
         </div>
       </section>
@@ -430,7 +440,25 @@ app.innerHTML = `
           <label class="field-label" for="https-mode">${t("httpsModeTitle")}</label>
           <select id="https-mode" class="select-field"><option value="tunnel">${t("httpsTunnel")}</option><option value="inspect"${isLinux ? " disabled" : ""}>${t("httpsInspect")}</option></select>
           <p id="https-inspect-unavailable" class="field-help" role="note"${isLinux ? "" : " hidden"}>${t("httpsInspectUnavailable")}</p>
+          <p id="https-certificate-state" class="setup-inline-state" role="status"></p>
           <p id="https-mode-help" class="field-help"></p>
+          <div id="https-inspect-options" class="stacked-control" hidden>
+          <div id="https-device-controls" class="stacked-control">
+            <label class="field-label" for="https-device-scope">${t("httpsDeviceScopeTitle")}</label>
+            <select id="https-device-scope" class="select-field" aria-describedby="https-device-scope-help"><option value="selectedDevices">${t("httpsDevicesSelected")}</option><option value="allDevices">${t("httpsDevicesAll")}</option></select>
+            <p id="https-device-scope-help" class="field-help"></p>
+            <fieldset id="https-device-choice" class="https-device-choice">
+              <legend>${t("httpsDeviceListTitle")}</legend>
+              <div id="https-device-list" class="https-device-list"></div>
+              <p id="https-devices-empty" class="field-help">${t("httpsDevicesEmpty")}</p>
+              <button id="https-add-device" class="text-action device-setup-link-button" type="button">${t("httpsAddDevice")} →</button>
+            </fieldset>
+            <p id="https-device-warning" class="setup-inline-state" data-state="warning" role="status" hidden></p>
+            <section id="https-device-statuses" class="https-device-statuses" aria-labelledby="https-status-title" hidden>
+              <h3 id="https-status-title">${t("httpsStatusTitle")}</h3>
+              <ul id="https-status-list"></ul>
+            </section>
+          </div>
           <div class="certificate-setup">
             <p id="tls-authority-state" class="field-help" aria-live="polite">${t("tlsNotPrepared")}</p>
             <p id="tls-fingerprint" class="certificate-fingerprint"></p>
@@ -449,6 +477,7 @@ app.innerHTML = `
           <label class="field-label" for="https-bypass-hosts">${t("bypassHosts")}</label>
           <textarea id="https-bypass-hosts" class="text-area" spellcheck="false" aria-describedby="offline-settings-error"></textarea>
           <label class="check-row" for="https-trust-ack"><input id="https-trust-ack" type="checkbox" /><span>${t("tlsTrustAck")}</span></label>
+          </div>
           <label class="field-label" for="dns-mode">${t("dnsModeTitle")}</label>
           <select id="dns-mode" class="select-field"><option value="system">${t("dnsSystem")}</option><option value="cloudflare">${t("dnsCloudflare")}</option></select>
           <p id="dns-mode-help" class="field-help"></p>
@@ -717,10 +746,20 @@ app.innerHTML = `
               </div>
               <label class="field-label" for="guide-https-mode">${t("httpsModeTitle")}</label>
               <select id="guide-https-mode" class="select-field"><option value="tunnel">${t("httpsTunnel")}</option><option value="inspect"${isLinux ? " disabled" : ""}>${t("httpsInspect")}</option></select>
+              <p id="guide-certificate-state" class="setup-inline-state" role="status"></p>
               <p id="guide-https-mode-help" class="field-help"></p>
+              <div id="guide-https-inspect-options" class="stacked-control" hidden>
+              <div id="guide-https-device-controls" class="stacked-control">
+                <label class="field-label" for="guide-https-device-scope">${t("httpsDeviceScopeTitle")}</label>
+                <select id="guide-https-device-scope" class="select-field" aria-describedby="guide-https-device-scope-help"><option value="selectedDevices">${t("httpsDevicesSelected")}</option><option value="allDevices">${t("httpsDevicesAll")}</option></select>
+                <p id="guide-https-device-scope-help" class="field-help"></p>
+                <p id="guide-https-device-warning" class="setup-inline-state" data-state="warning" role="status" hidden></p>
+                <button id="guide-choose-devices" class="text-action device-setup-link-button" type="button">${t("httpsChooseDevices")} →</button>
+              </div>
               <label class="field-label" for="guide-https-inspection-scope">${t("httpsScopeTitle")}</label>
               <select id="guide-https-inspection-scope" class="select-field" aria-describedby="guide-https-scope-help"><option value="selectedHosts">${t("httpsScopeSelected")}</option><option value="allSupportedHosts">${t("httpsScopeAll")}</option></select>
               <p id="guide-https-scope-help" class="field-help"></p>
+              </div>
               <label class="switch-row setup-cache-toggle" for="guide-cache-enabled">
                 <span><strong>${t("enablePublicCache")}</strong><small>${t("enablePublicCacheHelp")}</small></span>
                 <input id="guide-cache-enabled" type="checkbox" />
@@ -809,6 +848,10 @@ app.innerHTML = `
               </div>
               <p>${t("proxyPromptHelp")}</p>
               </div>
+              <div id="guide-shared-login-note" class="certificate-note" hidden>
+                <p id="guide-shared-login-copy"></p>
+                <button id="guide-open-profiles" class="text-action device-setup-link-button" type="button">${t("guideOpenProfiles")} →</button>
+              </div>
               <div class="route-actions">
                 <button id="guide-edit-access" class="secondary-button" type="button">${t("changeOrDisableAccess")}</button>
                 <button id="guide-copy-all" class="secondary-button" type="button" disabled>${t("copyAllProxyDetails")}</button>
@@ -877,7 +920,14 @@ app.innerHTML = `
         </li>
       </ol>
 
-      <section id="device-setup-card" class="device-setup-card" aria-labelledby="device-setup-title">
+      <section id="certificate-not-needed" class="device-setup-card certificate-not-needed" aria-labelledby="certificate-not-needed-title">
+        <h2 id="certificate-not-needed-title">${t("certificateNotNeededTitle")}</h2>
+        <p id="certificate-not-needed-copy">${t("certificateNotNeededCopy")}</p>
+        <p class="field-help">${t("certificateOptionalCopy")}</p>
+        <button id="certificate-open-settings" class="text-action device-setup-link-button" type="button">${t("certificateOptionalAction")} →</button>
+      </section>
+
+      <section id="device-setup-card" class="device-setup-card" aria-labelledby="device-setup-title" hidden>
         <header class="device-setup-heading">
           <p class="eyebrow">${t("deviceSetupEyebrow")}</p>
           <h2 id="device-setup-title" tabindex="-1">${t("deviceSetupTitle")}</h2>
@@ -998,18 +1048,36 @@ let draft: Settings | null = null;
 // so a concurrent change surfaces as a conflict instead of being silently overwritten.
 let draftRevision: string | undefined;
 let dirty = false;
+let editGeneration = 0;
+let appliedRefreshFailed = false;
+let appliedNotice: "serviceAppliedRefreshFailed" | "settingsSavedWithoutRotation" | "settingsSavedWithoutBlock" | "settingsSavedWithoutAllow" = "serviceAppliedRefreshFailed";
+let pendingAccessRevision: string | null = null;
+let rotationNeedsRefresh = false;
+// A complete read can confirm service availability without superseding a disputed revision.
+let accessBarrier: { revision: string; notice: "serviceConflict" | "rotationUnverified" } | null = null;
+// The key shown before a rotation with an unknown outcome. The next complete read settles it.
+let keyBeforeRotation: string | null = null;
+let keyChangeConfirmed = false;
+// Start changed no settings, so any complete read may release the editors again.
+let appliedWithoutWrite = false;
+let stopNeedsRefresh = false;
+let stopWarning = "";
+let outdatedPressNotice: string | null = null;
 let busy = false;
 let activitySnapshotGeneration = 0;
 let activityPaused = false;
 let displayedActivity: Activity[] = [];
 let deviceRenderSignature = "";
+let httpsDeviceListSignature = "";
+let httpsStatusSignature = "";
 let refreshing = false;
 let noticeTimer: number | undefined;
 let guideConnectionMode: ConnectionMode = "sameWifi";
 let guideSelectedIp: string | null = null;
 let guideHotspotFallbackVisible = false;
-let guideSelectionInitialized = false;
-let guideCacheEnabled = false;
+let confirmedHotspotFallbackIp: string | null = null;
+// Only the guide can activate a pending LAN choice. Cache belongs to the shared draft.
+let guideDirty = false;
 let guidePasswordRevealed = false;
 let guideBaselineAuthenticatedRequests: number | null = null;
 let guideBaselineSuccessfulRequests: number | null = null;
@@ -1065,7 +1133,7 @@ byId("add-upstream").addEventListener("click",()=>{if(!draft||busy)return;draft.
 byId("import-feed").addEventListener("click",()=>void runBusy(async()=>{
   const file=byId<HTMLInputElement>("feed-file").files?.[0];const name=byId<HTMLInputElement>("feed-name").value.trim();
   if(!file||!name||file.size>2*1024*1024){showNotice(t("feedInvalid"),"error");return;}
-  if(dirty&&!await applyDirtyDraft())return;
+  if(appliedRefreshFailed || rotationNeedsRefresh || (dirty && !await applyDirtyDraft()))return;
   const next=await invoke<AppSnapshot>("import_filter_feed",{name,content:await file.text(),expectedRevision:draftRevision});
   syncFromSnapshot(next,true);byId<HTMLInputElement>("feed-file").value="";showNotice(t("feedImported"),"success");
 }));
@@ -1144,6 +1212,39 @@ byId("device-setup-open-settings").addEventListener("click", () => {
   lanCheckbox.focus({ preventScroll: true });
 });
 byId("open-phone-setup").addEventListener("click", () => focusDeviceSetup());
+for (const id of ["certificate-open-settings", "guide-choose-devices"]) {
+  byId(id).addEventListener("click", () => {
+    showPage("settings");
+    byId("https-mode-title").scrollIntoView({ block: "start" });
+    byId<HTMLSelectElement>("https-mode").focus({ preventScroll: true });
+  });
+}
+byId("guide-open-profiles").addEventListener("click", () => {
+  showPage("settings");
+  const editors = byId("profile-editors");
+  editors.scrollIntoView({ block: "start" });
+  editors.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
+});
+for (const id of ["https-device-scope", "guide-https-device-scope"]) {
+  byId<HTMLSelectElement>(id).addEventListener("change", (event) => {
+    if (!draft || busy) return;
+    draft.httpsDeviceScope = (event.target as HTMLSelectElement).value as HttpsDeviceScope;
+    markDirty(); renderSettings(); renderGuide();
+  });
+}
+byId("https-device-list").addEventListener("change", (event) => {
+  const input = event.target as HTMLInputElement;
+  if (!draft || busy || !input.dataset.httpsDevice) return;
+  toggleInspectedDevice(draft, input.dataset.httpsDevice, input.checked);
+  markDirty(); renderSettings(); renderGuide();
+});
+byId("https-add-device").addEventListener("click", () => {
+  byId<HTMLButtonElement>("add-profile").click();
+  const cards = byId("profile-editors").querySelectorAll<HTMLElement>(".profile-card");
+  const card = cards[cards.length - 1];
+  card?.scrollIntoView({ block: "center" });
+  card?.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
+});
 byId<HTMLSelectElement>("device-setup-address-select").addEventListener("change", (event) => {
   deviceSetupPreferredIp = (event.target as HTMLSelectElement).value || null;
   renderDeviceSetup();
@@ -1197,7 +1298,7 @@ document.querySelectorAll<HTMLButtonElement>("[data-locale]").forEach((button) =
   button.addEventListener("click", () => {
     const nextLocale = button.dataset.locale as Locale | undefined;
     if (!nextLocale || nextLocale === locale) return;
-    if (dirty && !window.confirm(t("unsavedLocaleChange"))) return;
+    if ((dirty || guideDirty) && !window.confirm(t("unsavedLocaleChange"))) return;
     persistLocale(nextLocale);
     window.location.reload();
   });
@@ -1207,14 +1308,81 @@ document.querySelectorAll<HTMLButtonElement>(".nav-link").forEach((button) => {
   button.addEventListener("click", () => showPage(button.dataset.page ?? "home"));
 });
 
-serviceToggle.addEventListener("click", () => void toggleService());
+ignoreHeldEnter(document.addEventListener.bind(document));
+guardPresses(byId("service-panel"), {
+  selector: "#service-toggle",
+  target: () => "service",
+  intent: () => snapshot && !snapshot.running && !stopNeedsRefresh ? "start" : "stop",
+  run: () => toggleService(),
+  outdated: showOutdatedPress,
+  accepted: clearOutdatedPress,
+});
+guardPresses(byId("device-list"), {
+  selector: ".device-action",
+  target: (action) => action.dataset.ip ?? "",
+  intent: (ip) => snapshot?.settings.deniedClientIps.includes(ip) ? "allow" : "deny",
+  run: (ip, intent) => setDeviceAllowed(ip, intent === "allow"),
+  outdated: showOutdatedPress,
+  accepted: clearOutdatedPress,
+});
+
+guardPresses(byId("https-status-list"), {
+  selector: ".https-device-action",
+  target: (action) => `${action.dataset.action} ${action.dataset.device}`,
+  intent: (target) => {
+    const [action, device] = splitDeviceAction(target);
+    const choice = snapshot?.httpsDevices?.find((entry) => entry.device === device)?.choice;
+    return deviceActions(choice).includes(action) ? action : "gone";
+  },
+  run: (target) => {
+    const [action, device] = splitDeviceAction(target);
+    return setDeviceInspection(device, action === "inspect");
+  },
+  outdated: showOutdatedPress,
+  accepted: clearOutdatedPress,
+});
+
+function splitDeviceAction(target: string): [DeviceAction, string] {
+  const at = target.indexOf(" ");
+  return [target.slice(0, at) as DeviceAction, target.slice(at + 1)];
+}
+
+function showOutdatedPress(): void {
+  const notice = byId("notice");
+  const current = !notice.hidden && notice.dataset.source === "backend" ? ` ${notice.textContent}` : "";
+  showNotice(`${t("pressOutdated")}${current}`, "warning");
+  outdatedPressNotice = notice.textContent;
+}
+
+function clearOutdatedPress(): void {
+  const notice = byId("notice");
+  // Rendering puts a current service warning back.
+  if (outdatedPressNotice !== null && notice.textContent === outdatedPressNotice) notice.hidden = true;
+  outdatedPressNotice = null;
+}
 
 async function toggleService(): Promise<void> {
   if (!snapshot || busy) return;
   const running = !snapshot.running;
-  if (!running) {
+  if (!running || stopNeedsRefresh) {
     await runBusy(async () => {
-      snapshot = await invoke<AppSnapshot>("set_running", { running: false });
+      if (stopNeedsRefresh) {
+        const latest = await invoke<AppSnapshot>("get_snapshot");
+        syncFromSnapshot(latest);
+        if (stopNeedsRefresh || !latest.running) return;
+      }
+      try {
+        snapshot = await invoke<AppSnapshot>("set_running", { running: false });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const persistence = message.startsWith("HOMEPROXY_SERVICE:stop_persistence:");
+        if (!persistence && !isAppliedRefreshFailure(error)) throw error;
+        // Both replies confirm that the listeners stopped. Only persistence failed in the first case.
+        stopWarning = persistence ? translateCoreMessage(STOP_PERSISTENCE_MESSAGE, locale) : t("stopAppliedRefreshFailed");
+        stopNeedsRefresh = true;
+        if (snapshot) snapshot = { ...snapshot, running: false, proxyAddresses: [], socks5Addresses: [], listenerError: null, lastError: null };
+        return;
+      }
       syncFromSnapshot(snapshot);
     });
     return;
@@ -1226,18 +1394,25 @@ async function toggleService(): Promise<void> {
   }
   await runBusy(async () => {
     if (!(await applyDirtyDraft())) return;
-    snapshot = await invoke<AppSnapshot>("set_running", { running });
-    syncFromSnapshot(snapshot, true);
+    try {
+      snapshot = await invoke<AppSnapshot>("set_running", { running });
+    } catch (error) {
+      if (isAppliedRefreshFailure(error)) appliedWithoutWrite = true;
+      throw error;
+    }
+    syncFromSnapshot(snapshot);
   });
 }
 
 byId<HTMLButtonElement>("home-guide").addEventListener("click", () => showPage("guide"));
 document.querySelectorAll<HTMLInputElement>('input[name="guide-connection"]').forEach((input) => {
   input.addEventListener("change", () => {
-    if (!input.checked || !snapshot) return;
+    if (!input.checked || !snapshot || busy) return;
+    guideDirty = true;
     guideConnectionMode = input.value as ConnectionMode;
     guideHotspotFallbackVisible = false;
-    guideSelectedIp = recommendedLanAddress(snapshot.availableAddresses, guideConnectionMode)?.ip ?? null;
+    guideSelectedIp = null;
+    guideSelectedIp = guideRecommendation(snapshot.availableAddresses)?.ip ?? null;
     renderGuide();
     focusGuideStep("guide-step-address");
   });
@@ -1245,20 +1420,16 @@ document.querySelectorAll<HTMLInputElement>('input[name="guide-connection"]').fo
 
 byId<HTMLButtonElement>("guide-refresh-addresses").addEventListener("click", async () => {
   await refresh();
-  if (!snapshot) return;
-  const currentAvailable = snapshot.availableAddresses.some((address) => address.ip === guideSelectedIp);
-  if (!currentAvailable) {
-    guideSelectedIp = recommendedLanAddress(snapshot.availableAddresses, guideConnectionMode)?.ip ?? null;
-  }
-  renderGuide();
 });
 
 byId<HTMLButtonElement>("guide-hotspot-fallback").addEventListener("click", () => {
-  if (!snapshot || guideConnectionMode !== "hotspot") return;
+  if (!snapshot || busy || guideConnectionMode !== "hotspot") return;
   guideHotspotFallbackVisible = !guideHotspotFallbackVisible;
   if (!guideHotspotFallbackVisible) {
-    const selected = snapshot.availableAddresses.find((address) => address.ip === guideSelectedIp);
-    if (selected && classifyLanAddress(selected) === "unknown") guideSelectedIp = null;
+    guideDirty = true;
+    confirmedHotspotFallbackIp = null;
+    guideSelectedIp = null;
+    syncGuideSelection(snapshot);
   }
   guideAddressRenderSignature = "";
   renderGuide();
@@ -1267,7 +1438,11 @@ byId<HTMLButtonElement>("guide-hotspot-fallback").addEventListener("click", () =
 guidePrepareButton.addEventListener("click", () => void prepareGuidedSetup());
 
 guideCacheCheckbox.addEventListener("change", () => {
-  guideCacheEnabled = guideCacheCheckbox.checked;
+  if (!draft || busy) return;
+  draft.cacheEnabled = guideCacheCheckbox.checked;
+  markDirty();
+  renderSettings();
+  renderGuide();
 });
 
 guideProxyPortInput.addEventListener("input", () => updateDraftPort("proxyPort", guideProxyPortInput));
@@ -1323,6 +1498,7 @@ guideProxyPasswordInput.addEventListener("input", () => {
 guideVerifyButton.addEventListener("click", () => void beginGuideVerification());
 
 const toggleGuidePasswordReveal = (): void => {
+  if (draftKeyCopyBlocked()) return;
   guidePasswordRevealed = !guidePasswordRevealed;
   renderGuide();
 };
@@ -1335,13 +1511,14 @@ document.querySelectorAll<HTMLButtonElement>("button[data-guide-copy]").forEach(
   button.addEventListener("click", async () => {
     const details = guideProxyDetails();
     const field = button.dataset.guideCopy as keyof typeof details | undefined;
-    if (!field || !details[field]) return;
+    if (button.disabled || stopNeedsRefresh || !field || !details[field] || (field === "key" && draftKeyCopyBlocked())) return;
     await copyText(details[field], t("copied"));
   });
 });
 
 document.querySelectorAll<HTMLButtonElement>("button[data-guide-host-copy]").forEach((button) => {
   button.addEventListener("click", async () => {
+    if (button.disabled || stopNeedsRefresh) return;
     const value = button.dataset.guideHostCopy === "port"
       ? String(snapshot?.settings.proxyPort ?? DEFAULT_PROXY_PORT)
       : "127.0.0.1";
@@ -1350,6 +1527,7 @@ document.querySelectorAll<HTMLButtonElement>("button[data-guide-host-copy]").for
 });
 
 byId<HTMLButtonElement>("guide-copy-socks5").addEventListener("click", async () => {
+  if (draftKeyCopyBlocked() || byId<HTMLButtonElement>("guide-copy-socks5").disabled) return;
   const details = guideSocks5Details();
   if (!details.address || !details.port) return;
   const lines = [
@@ -1369,10 +1547,12 @@ byId<HTMLButtonElement>("guide-copy-socks5").addEventListener("click", async () 
 });
 
 byId<HTMLButtonElement>("guide-copy-ca").addEventListener("click", async () => {
+  if (stopNeedsRefresh || byId<HTMLButtonElement>("guide-copy-ca").disabled) return;
   await copyText("http://homeproxy.test/ca.cer", t("caDownloadCopied"));
 });
 
 byId<HTMLButtonElement>("guide-copy-all").addEventListener("click", async () => {
+  if (draftKeyCopyBlocked() || byId<HTMLButtonElement>("guide-copy-all").disabled) return;
   const details = guideProxyDetails();
   if (!details.address) return;
   const lines = [
@@ -1387,6 +1567,9 @@ byId<HTMLButtonElement>("guide-copy-all").addEventListener("click", async () => 
   } else {
     lines.push(t("loginNotRequired"));
   }
+  // The text leaves this window, so the exception has to go with it.
+  const note = snapshot && sharedLoginNote(snapshot.settings, snapshot.httpsDevices);
+  if (note) lines.push(t(note.key, { devices: note.devices }));
   await copyText(lines.join("\n"), t("proxyDetailsCopied"));
 });
 
@@ -1409,14 +1592,24 @@ byId("discard-settings").addEventListener("click", async () => {
   if (!snapshot || busy) return;
   await runBusy(async () => {
     // A conflict can arrive before the polling loop sees the new revision.
-    const latest = isLinux ? await invoke<AppSnapshot>("get_snapshot") : snapshot;
+    const latest = await invoke<AppSnapshot>("get_snapshot");
     if (!latest) return;
+    if ((appliedRefreshFailed || rotationNeedsRefresh || accessBarrier) && (!latest.revision || latest.revision === "recovery")) {
+      syncFromSnapshot(latest);
+      return;
+    }
     byId("notice").hidden = true;
     (document.activeElement as HTMLElement | null)?.blur();
     byId("device-list").replaceChildren();
     deviceRenderSignature = "";
-    guideCacheEnabled = latest.settings.cacheEnabled;
+    // Discard invalid raw fields and handlers bound to the previous profile objects.
+    byId("profile-editors").replaceChildren();
+    guideDirty = false;
+    confirmedHotspotFallbackIp = null;
+    clearAppliedFailure();
+    const keyUnchanged = accessBarrier?.notice === "rotationUnverified" && latest.settings.proxyPassword === keyBeforeRotation;
     syncFromSnapshot(latest, true);
+    if (keyUnchanged && !accessBarrier) showNotice(t("keyUnchanged"), "warning");
   });
 });
 saveButton.addEventListener("click", async () => {
@@ -1426,15 +1619,16 @@ saveButton.addEventListener("click", async () => {
   });
 });
 
-async function applyDirtyDraft(): Promise<boolean> {
+// Both submit paths must read the raw editors before using the last valid draft values.
+function validateAndApplyDraft(): boolean {
+  if (!draft) return false;
   if (hasInvalidDeviceLimits()) { showNotice(t("invalidLimit"), "error"); return false; }
   const cacheValidation = currentCacheValidation();
   if (!cacheValidation.ok) { showNotice(cacheErrorText(cacheValidation), "error"); return false; }
   const offlineValidation = currentOfflineValidation();
   if (offlineValidation.error) { showNotice(offlineErrorText(offlineValidation.error), "error"); return false; }
-  if(hasInvalidPolicy()){showNotice(t("policyInvalid"),"error");return false;}
-  if(hasInvalidRouting()){showNotice(t("routingInvalid"),"error");return false;}
-  if (!draft || !dirty) return true;
+  if (hasInvalidPolicy()) { showNotice(t("policyInvalid"), "error"); return false; }
+  if (hasInvalidRouting()) { showNotice(t("routingInvalid"), "error"); return false; }
   const portError = validateServicePorts(draft);
   if (portError) {
     showNotice(servicePortErrorMessage(portError), "error");
@@ -1444,9 +1638,28 @@ async function applyDirtyDraft(): Promise<boolean> {
   Object.assign(draft, offlineValidation.values);
   applyPolicyDraft();
   applyRoutingDraft();
+  return true;
+}
+
+async function applyDirtyDraft(): Promise<boolean> {
+  if (appliedRefreshFailed || rotationNeedsRefresh) return false;
+  if (snapshot && (dirty || guideDirty) && draftRevision !== snapshot.revision) {
+    showNotice(t("serviceConflict"), "error", false);
+    return false;
+  }
+  if (!draft || !validateAndApplyDraft()) return false;
+  if (!dirty) return true;
+  const sentGeneration = editGeneration;
   snapshot = await invoke<AppSnapshot>("apply_settings", { settings: draft, expectedRevision: draftRevision });
+  if (editGeneration !== sentGeneration) {
+    // Keep later edits and raw editor text on top of our acknowledged write.
+    draftRevision = snapshot.revision;
+    syncFromSnapshot(snapshot);
+    showNotice(t("newerEditsPending"), "warning");
+    return false;
+  }
   syncFromSnapshot(snapshot, true);
-  showNotice(t("settingsSaved"), "success");
+  showNotice(guideDirty ? `${t("settingsSaved")} ${t("guideAddressPending")}` : t("settingsSaved"), "success");
   return true;
 }
 
@@ -1497,20 +1710,28 @@ lanAuthCheckbox.addEventListener("change", () => {
 proxyUserInput.addEventListener("input", () => {
   if (!draft) return;
   draft.proxyUsername = proxyUserInput.value;
+  guidePasswordRevealed = false;
   markDirty();
+  renderGuide();
 });
 
 proxyPasswordInput.addEventListener("input", () => {
   if (!draft) return;
   draft.proxyPassword = proxyPasswordInput.value;
+  guidePasswordRevealed = false;
   markDirty();
+  renderGuide();
 });
 
 listenSelect.addEventListener("change", () => {
   if (!draft) return;
   draft.listenIps = Array.from(listenSelect.selectedOptions).map((option) => option.value).filter(Boolean);
   draft.listenIp = draft.listenIps[0] ?? null;
+  guideDirty = false;
+  confirmedHotspotFallbackIp = null;
+  if (snapshot) syncGuideSelection(snapshot);
   markDirty();
+  renderGuide();
 });
 
 cacheCheckbox.addEventListener("change", () => {
@@ -1518,6 +1739,7 @@ cacheCheckbox.addEventListener("change", () => {
   draft.cacheEnabled = cacheCheckbox.checked;
   markDirty();
   renderSettings();
+  renderGuide();
 });
 
 for (const field of CACHE_FIELDS) {
@@ -1559,27 +1781,20 @@ document.querySelectorAll<HTMLDivElement>(".segmented[data-setting]").forEach((g
 document.querySelectorAll<HTMLButtonElement>("button[data-copy]").forEach((button) => {
   button.addEventListener("click", async () => {
     const target = button.dataset.copy;
-    if (!target) return;
+    if (!target || stopNeedsRefresh || (target === "proxy-password" && draftKeyCopyBlocked())) return;
     await copyText(byId<HTMLInputElement>(target).value, t("copied"));
   });
 });
 
 byId<HTMLButtonElement>("reveal-password").addEventListener("click", () => {
+  if (draftKeyCopyBlocked()) return;
   const input = byId<HTMLInputElement>("proxy-password");
   const reveal = byId<HTMLButtonElement>("reveal-password");
   input.type = input.type === "password" ? "text" : "password";
   reveal.textContent = input.type === "password" ? t("show") : t("hide");
 });
 
-byId<HTMLButtonElement>("rotate-password").addEventListener("click", async () => {
-  if (busy) return;
-  await runBusy(async () => {
-    if (!(await applyDirtyDraft())) return;
-    snapshot = await invoke<AppSnapshot>("rotate_proxy_password");
-    syncFromSnapshot(snapshot, true);
-    showNotice(t("newKeyActive"), "warning");
-  });
-});
+byId<HTMLButtonElement>("rotate-password").addEventListener("click", () => changeAccess());
 
 let preparationError: string | null = null;
 let preparationJobRenderState: PreparationJobRenderState | undefined;
@@ -1757,7 +1972,7 @@ function renderActivity(): void {
 }
 
 function showPage(page: string): void {
-  byId("settings-savebar").hidden = page !== "settings" || !dirty;
+  byId("settings-savebar").hidden = page !== "settings" || !(dirty || guideDirty || appliedRefreshFailed || accessBarrier);
   document.querySelectorAll<HTMLButtonElement>(".nav-link").forEach((button) => {
     const active = button.dataset.page === page;
     button.classList.toggle("is-active", active);
@@ -1783,13 +1998,50 @@ function renderAbout(next: AppSnapshot | null): void {
 renderAbout(null);
 
 function syncFromSnapshot(next: AppSnapshot, forceDraft = false): void {
+  const verified = next.revision && next.revision !== "recovery";
+  // A recovery placeholder cannot verify a previous Stop or supply live endpoints.
+  if (stopNeedsRefresh && !verified) {
+    // Its error still explains how to repair the settings file.
+    if (snapshot) snapshot = { ...snapshot, lastError: next.lastError };
+    render();
+    return;
+  }
   snapshot = next;
   snapshotUnavailable = false;
+  stopNeedsRefresh = false;
+  if (verified && typeof next.settings.proxyPassword === "string" &&
+      (!next.settings.lanAuthEnabled || next.settings.proxyPassword.length > 0) &&
+      Array.isArray(next.settings.deniedClientIps)) {
+    rotationNeedsRefresh = false;
+    // The barrier survives polls of the same revision. Only an explicit reload accepts it.
+    if (accessBarrier && (forceDraft || next.revision !== accessBarrier.revision)) accessBarrier = null;
+    if (keyBeforeRotation !== null && !accessBarrier) {
+      keyChangeConfirmed = next.settings.proxyPassword !== keyBeforeRotation;
+      keyBeforeRotation = null;
+    }
+    if (appliedWithoutWrite) clearAppliedFailure();
+  }
+  if (draft && !rotationNeedsRefresh && pendingAccessRevision && next.revision === pendingAccessRevision &&
+      typeof next.settings.proxyPassword === "string" && Array.isArray(next.settings.deniedClientIps)) {
+    // Only reconcile fields changed by the acknowledged access command. Keep newer raw edits.
+    draft.proxyPassword = next.settings.proxyPassword;
+    draft.deniedClientIps = [...next.settings.deniedClientIps];
+    draftRevision = next.revision;
+    clearAppliedFailure();
+  }
   // These public facts are authoritative, including a removed or replaced CA.
   if (next.httpsAuthority) tlsStatus = { ...next.httpsAuthority };
-  syncGuideSelection(next);
   const settingsChanged = !draft || JSON.stringify(draft) !== JSON.stringify(next.settings);
-  if ((!dirty && settingsChanged) || forceDraft) {
+  const revisionChanged = draftRevision !== next.revision;
+  const keepDraft = dirty || appliedRefreshFailed || (guideDirty && revisionChanged);
+  const replaceDraft = forceDraft || (!keepDraft && (settingsChanged || revisionChanged));
+  if (replaceDraft) {
+    // Focused editors close over their profile objects, even on a running-state update.
+    const sameProfiles = !forceDraft && draft &&
+      JSON.stringify(draft.deviceProfiles) === JSON.stringify(next.settings.deviceProfiles ?? [])
+      ? draft.deviceProfiles : null;
+    // Revealing one key is not consent to show its replacement.
+    if (draft && draft.proxyPassword !== next.settings.proxyPassword) concealKey();
     draft = structuredClone(next.settings);
     draft.automaticRecovery ??= true;
     draft.socks5UdpEnabled ??= false;
@@ -1807,7 +2059,9 @@ function syncFromSnapshot(next: AppSnapshot, forceDraft = false): void {
     draft.filterFeeds??=[];
     cacheInputsNeedReset = true;
     offlineInputsNeedReset = true;
-    policyInputsNeedReset=true;profileEditorSignature="";
+    policyInputsNeedReset = true;
+    if (sameProfiles) draft.deviceProfiles = sameProfiles;
+    else profileEditorSignature = "";
     routingInputsNeedReset=true;upstreamEditorSignature="";
     draftRevision = next.revision;
     dirty = false;
@@ -1817,31 +2071,50 @@ function syncFromSnapshot(next: AppSnapshot, forceDraft = false): void {
       dirty = true;
     }
   }
-  if (!dirty) draftRevision = next.revision;
+  // Keep the entire old selection on conflict, even if an adapter disappeared.
+  if (replaceDraft || !revisionChanged) syncGuideSelection(next);
   render();
 }
 
+function guideRecommendation(addresses: readonly LanAddress[]): LanAddress | null {
+  const preferred = addresses.find(address => address.ip === (guideSelectedIp ?? draft?.listenIp));
+  if (guideConnectionMode === "hotspot") {
+    if (preferred && classifyLanAddress(preferred) === "hotspot") return preferred;
+    if (guideHotspotFallbackVisible && guideSelectedIp) return null;
+  } else if (preferred && classifyLanAddress(preferred) === "home") {
+    return preferred;
+  }
+  return recommendedLanAddress(addresses, guideConnectionMode);
+}
+
 function syncGuideSelection(next: AppSnapshot): void {
-  if (!guideSelectionInitialized) {
-    const configured = next.availableAddresses.find((address) => address.ip === next.settings.listenIp);
+  if (!guideDirty) {
+    // An automatic fallback must yield to the configured adapter when it returns.
+    const configured = next.availableAddresses.find((address) => address.ip === draft?.listenIp);
     const configuredKind = configured ? classifyLanAddress(configured) : null;
+    if (confirmedHotspotFallbackIp && confirmedHotspotFallbackIp === draft?.listenIp &&
+        (!configured || configuredKind === "unknown")) {
+      guideConnectionMode = "hotspot";
+      guideSelectedIp = confirmedHotspotFallbackIp;
+      guideHotspotFallbackVisible = true;
+      return;
+    }
+    confirmedHotspotFallbackIp = null;
     guideConnectionMode = configuredKind === "hotspot" ? "hotspot" : "sameWifi";
-    guideSelectedIp = configured && !isUnsafeGuideAddress(configuredKind)
-      ? configured.ip
-      : recommendedLanAddress(next.availableAddresses, guideConnectionMode)?.ip ?? null;
-    guideCacheEnabled = next.settings.cacheEnabled;
-    guideSelectionInitialized = true;
+    const preferred = configured && !isUnsafeGuideAddress(configuredKind) ? configured.ip : null;
+    guideSelectedIp = availableGuideSelection(next.availableAddresses, preferred, guideConnectionMode);
+    guideHotspotFallbackVisible = false;
     return;
   }
 
-  const recommended = recommendedLanAddress(next.availableAddresses, guideConnectionMode);
+  const recommended = guideRecommendation(next.availableAddresses);
   if (guideConnectionMode === "hotspot" && recommended) {
     guideSelectedIp = recommended.ip;
     guideHotspotFallbackVisible = false;
     return;
   }
 
-  guideSelectedIp = availableGuideSelection(next.availableAddresses, guideSelectedIp, guideConnectionMode);
+  guideSelectedIp ??= recommended?.ip ?? null;
 }
 
 function render(): void {
@@ -1881,7 +2154,12 @@ function render(): void {
 
   byId("profile-ads").textContent = adblockLabel(snapshot.settings.adblockMode);
   byId("profile-images").textContent = compressionLabel(snapshot.settings.compressionPreset);
-  byId("https-summary").textContent = t(!inspectionSupported() || snapshot.settings.httpsMode === "tunnel" ? "httpsTunnelCopy" : "httpsInspectCopy");
+  const deviceStatuses = relevantDeviceStatuses(snapshot.settings, snapshot.httpsDevices);
+  const movedDevices = deviceStatuses.filter(({ choice }) => choice === "autoTunnel").length;
+  const rejectingDevices = deviceStatuses.filter(({ choice }) => choice === "rejecting").length;
+  byId("https-summary").textContent = t(!inspectionSupported() || snapshot.settings.httpsMode === "tunnel" ? "httpsTunnelCopy" : "httpsInspectCopy")
+    + (movedDevices ? ` ${t("httpsMovedSummary", { count: formatCount(movedDevices) })}` : "")
+    + (rejectingDevices ? ` ${t("httpsRejectingSummary", { count: formatCount(rejectingDevices) })}` : "");
   const cacheLabel = cacheProfileLabel(snapshot.settings, inspectionSupported());
   byId("profile-cache").textContent = t(cacheLabel.key, { size: cacheLabel.size });
 
@@ -1892,20 +2170,41 @@ function render(): void {
     ? t("savedExplanation")
     : t("stoppedExplanation");
 
+  const messages: string[] = [];
+  if (stopNeedsRefresh) messages.push(stopWarning);
+  if (appliedRefreshFailed) {
+    messages.push(t(appliedNotice));
+  } else if (accessBarrier && (accessBarrier.notice === "rotationUnverified" || dirty || guideDirty)) {
+    // Without pending edits the rejected action keeps its own notice, which polling must not hide.
+    messages.push(t(accessBarrier.notice));
+  } else if (rotationNeedsRefresh) {
+    messages.push(t("rotationUnverified"));
+  } else if ((dirty || guideDirty) && draftRevision !== snapshot.revision) {
+    messages.push(t("serviceConflict"));
+  }
   if (snapshot.listenerError) {
-    showNotice(listenerBindFailureMessage(snapshot.listenerError), "error", false);
+    messages.push(listenerBindFailureMessage(snapshot.listenerError));
   } else if (snapshot.lastError) {
     const savedAddress = snapshot.settings.listenIp;
     const staleSavedAddress = snapshot.lastError === "Vybraná adresa teď není na tomto počítači dostupná."
       && savedAddress
       && !snapshot.availableAddresses.some((address) => address.ip === savedAddress);
-    showNotice(staleSavedAddress
+    messages.push(staleSavedAddress
       ? t("savedAddressUnavailable", { address: savedAddress ?? "" })
-      : translateBackendMessage(snapshot.lastError, locale), "error", false);
+      : translateBackendMessage(snapshot.lastError, locale));
+  }
+  if (snapshot.httpsDeviceSelectionLost) messages.push(t("httpsSelectionLost"));
+  if (snapshot.settings.httpsMode === "inspect" && snapshot.httpsDevices?.some(({ choice }) => choice === "undecided")) messages.push(t("httpsDecisionsLost"));
+  if (messages.length) {
+    if (keyChangeConfirmed) messages.unshift(t("newKeyActive"));
+    showNotice(messages.join(" "), "error", false);
+    byId("notice").dataset.source = "backend";
+  } else if (keyChangeConfirmed) {
+    keyChangeConfirmed = false;
+    showNotice(t("newKeyActive"), "warning");
   } else if (byId("notice").dataset.source === "backend") {
     byId("notice").hidden = true;
   }
-  if (snapshot.listenerError || snapshot.lastError) byId("notice").dataset.source = "backend";
   renderSettings();
   renderDevices();
   renderGuide();
@@ -1913,6 +2212,8 @@ function render(): void {
 
 function renderSettings(): void {
   if (!snapshot || !draft) return;
+  for (const input of [lanCheckbox, lanAuthCheckbox, cacheCheckbox, proxyPortInput,
+    socks5EnabledCheckbox, proxyUserInput, proxyPasswordInput]) input.disabled = busy;
   lanCheckbox.checked = draft.lanEnabled;
   lanAuthCheckbox.checked = draft.lanAuthEnabled;
   cacheCheckbox.checked = draft.cacheEnabled;
@@ -1921,14 +2222,15 @@ function renderSettings(): void {
   byId("dns-mode-help").textContent = t(draft.dnsMode === "cloudflare" ? "dnsCloudflareCopy" : "dnsSystemCopy");
   byId<HTMLSelectElement>("https-mode").value = draft.httpsMode ?? "inspect";
   byId<HTMLSelectElement>("https-mode").disabled = busy;
+  renderCertificateState("https-certificate-state");
   byId("https-mode-help").textContent = t(!inspectionSupported() || draft.httpsMode === "tunnel" ? "httpsTunnelCopy" : "httpsInspectCopy");
   syncPortInput(proxyPortInput, draft.proxyPort);
   socks5EnabledCheckbox.checked = draft.socks5Enabled;
   socks5UdpEnabledCheckbox.checked = draft.socks5UdpEnabled ?? false;
   socks5UdpEnabledCheckbox.disabled = busy || !draft.socks5Enabled;
   syncPortInput(socks5PortInput, draft.socks5Port);
-  socks5PortInput.disabled = !draft.socks5Enabled;
-  listenSelect.disabled = !draft.lanEnabled;
+  socks5PortInput.disabled = busy || !draft.socks5Enabled;
+  listenSelect.disabled = busy || !draft.lanEnabled;
   const addressRenderSignature = JSON.stringify(snapshot.availableAddresses);
   if (addressRenderSignature !== settingsAddressRenderSignature) {
     settingsAddressRenderSignature = addressRenderSignature;
@@ -1947,7 +2249,7 @@ function renderSettings(): void {
   const selectedIps = new Set(selectedLanIps(draft));
   Array.from(listenSelect.options).forEach((option) => { option.selected = selectedIps.has(option.value); });
   proxyUserInput.value = draft.proxyUsername;
-  proxyPasswordInput.value = draft.proxyPassword;
+  renderKeyEditors();
   byId("open-lan-warning").hidden = draft.lanAuthEnabled;
   byId("port-80-warning").hidden = draft.proxyPort !== 80;
   const portError = validateServicePorts(draft);
@@ -1955,6 +2257,7 @@ function renderSettings(): void {
   const servicePortsChanged = snapshot.settings.dnsMode !== draft.dnsMode
     || snapshot.settings.httpsMode !== draft.httpsMode
     || (snapshot.settings.httpsInspectionScope ?? "selectedHosts") !== draft.httpsInspectionScope
+    || deviceChoiceSignature(snapshot.settings) !== deviceChoiceSignature(draft)
     || (snapshot.settings.cacheMode ?? "online") !== draft.cacheMode
     || JSON.stringify(snapshot.settings.httpsInspectHosts ?? []) !== JSON.stringify(draft.httpsInspectHosts)
     || JSON.stringify(snapshot.settings.httpsBypassHosts ?? []) !== JSON.stringify(draft.httpsBypassHosts)
@@ -1966,8 +2269,8 @@ function renderSettings(): void {
     || snapshot.settings.socks5Port !== draft.socks5Port;
   byId("service-restart-note").hidden = !(snapshot.running && servicePortsChanged);
   const previewHost = settingsPreviewHost();
-  byId("http-endpoint-preview").textContent = serviceEndpoint(previewHost, draft.proxyPort);
-  byId("socks5-endpoint-preview").textContent = draft.socks5Enabled
+  byId("http-endpoint-preview").textContent = stopNeedsRefresh ? "" : serviceEndpoint(previewHost, draft.proxyPort);
+  byId("socks5-endpoint-preview").textContent = stopNeedsRefresh ? "" : draft.socks5Enabled
     ? serviceEndpoint(previewHost, draft.socks5Port)
     : t("disabledEndpoint");
   byId("socks5-endpoint-row").toggleAttribute("data-disabled", !draft.socks5Enabled);
@@ -1981,6 +2284,7 @@ function renderSettings(): void {
     : "";
   document.querySelectorAll<HTMLButtonElement>("button[data-proxy-port-preset]").forEach((button) => {
     const active = Number(button.dataset.proxyPortPreset) === draft?.proxyPort;
+    button.disabled = busy;
     button.classList.toggle("is-active", active);
     button.setAttribute("aria-pressed", String(active));
   });
@@ -1994,21 +2298,25 @@ function renderSettings(): void {
         : "";
     group.querySelectorAll<HTMLButtonElement>("button[data-value]").forEach((button) => {
       const active = button.dataset.value === String(selected);
+      button.disabled = busy;
       button.classList.toggle("is-active", active);
       button.setAttribute("aria-pressed", String(active));
     });
   });
   renderCacheControls();
+  renderHttpsDevices();
   renderOfflineControls();
   renderPreparationControls();
   renderPolicyControls();
   renderRoutingControls();
   const cacheInvalid = !currentCacheValidation().ok;
   const offlineInvalid = Boolean(currentOfflineValidation().error) || hasInvalidPolicy() || hasInvalidRouting();
-  byId("settings-savebar").hidden = !dirty || !byId("settings-page").classList.contains("is-active");
+  byId("settings-savebar").hidden = !(dirty || guideDirty || appliedRefreshFailed || accessBarrier) || !byId("settings-page").classList.contains("is-active");
   byId<HTMLButtonElement>("discard-settings").disabled = busy;
-  byId("settings-save-state").textContent = t(portError || cacheInvalid || offlineInvalid || hasInvalidDeviceLimits() ? "pendingInvalidChanges" : "pendingChanges");
-  saveButton.disabled = !dirty || busy || Boolean(portError) || cacheInvalid || offlineInvalid || Boolean(hasInvalidDeviceLimits());
+  const invalid = portError || cacheInvalid || offlineInvalid || hasInvalidDeviceLimits();
+  byId("settings-save-state").textContent = t(appliedRefreshFailed ? "reloadAfterWrite" : invalid ? "pendingInvalidChanges"
+    : accessBarrier && !dirty && !guideDirty ? "reloadToVerify" : guideDirty && !dirty ? "guideAddressPending" : "pendingChanges");
+  saveButton.disabled = !dirty || busy || Boolean(portError) || cacheInvalid || offlineInvalid || Boolean(hasInvalidDeviceLimits()) || appliedRefreshFailed || rotationNeedsRefresh;
   setTextIfChanged(saveButton, busy
     ? t("working")
     : snapshot.running && servicePortsChanged
@@ -2090,6 +2398,138 @@ function renderPreparationControls(): void {
   }
 }
 
+/** The pending choice; tunnel mode never asks anyone for a certificate. */
+function inspectionDrafted(): boolean {
+  return inspectionSupported() && draft?.httpsMode === "inspect";
+}
+
+function renderCertificateState(id: string): void {
+  const state = byId(id);
+  const needed = inspectionDrafted() && Boolean(draft && (draft.httpsInspectThisComputer || !deviceChoiceWarning(draft)));
+  setTextIfChanged(state, t(needed ? "certificateNeeded" : "certificateNotNeeded"));
+  state.dataset.state = needed ? "warning" : "ready";
+}
+
+function renderDeviceScope(prefix: "" | "guide-"): void {
+  if (!draft) return;
+  // Services without device selection inspect everyone and reject these fields.
+  byId(`${prefix}https-device-controls`).hidden = draft.httpsDeviceScope === undefined;
+  const scope = byId<HTMLSelectElement>(`${prefix}https-device-scope`);
+  scope.value = draft.httpsDeviceScope ?? "allDevices";
+  scope.disabled = busy || !inspectionSupported();
+  byId(`${prefix}https-device-scope-help`).textContent = t(selectsDevices(draft) ? "httpsDevicesSelectedHelp" : "httpsDevicesAllHelp");
+  const warning = deviceChoiceWarning(draft);
+  const element = byId(`${prefix}https-device-warning`);
+  element.hidden = !warning;
+  setTextIfChanged(element, warning ? t(warning) : "");
+}
+
+function renderHttpsDevices(): void {
+  if (!snapshot || !draft) return;
+  pruneInspectedProfiles(draft, draft.deviceProfiles);
+  renderDeviceScope("");
+  byId("https-device-choice").hidden = !selectsDevices(draft);
+  byId("https-devices-empty").hidden = draft.deviceProfiles.length > 0;
+  byId<HTMLButtonElement>("https-add-device").disabled = busy;
+  const entries = [
+    { id: THIS_COMPUTER, name: t("httpsThisComputer"), help: t("httpsThisComputerHelp") },
+    ...draft.deviceProfiles.map((profile) => ({ id: profileKey(profile.id), name: profile.name.trim() || t("profileUnnamed"),
+      help: t("httpsProfileHelp", { username: profile.username }) })),
+  ];
+  const list = byId("https-device-list");
+  const listSignature = JSON.stringify(entries);
+  if (listSignature !== httpsDeviceListSignature) {
+    httpsDeviceListSignature = listSignature;
+    list.replaceChildren(...entries.map(({ id, name, help }) => {
+      const label = document.createElement("label");
+      label.className = "check-row";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.dataset.httpsDevice = id;
+      const text = document.createElement("span");
+      const title = document.createElement("strong");
+      title.textContent = name;
+      const small = document.createElement("small");
+      small.textContent = help;
+      text.append(title, small);
+      label.append(input, text);
+      return label;
+    }));
+  }
+  for (const input of list.querySelectorAll<HTMLInputElement>("input")) {
+    input.checked = isDeviceChosen(draft, input.dataset.httpsDevice ?? "");
+    input.disabled = busy;
+  }
+  renderHttpsDeviceStatuses();
+}
+
+function renderHttpsDeviceStatuses(): void {
+  if (!snapshot) return;
+  const { settings } = snapshot;
+  const statuses = relevantDeviceStatuses(settings, snapshot.httpsDevices);
+  byId("https-device-statuses").hidden = !statuses.length;
+  const excepted = new Set(exceptedProfiles(settings, statuses).map(({ id }) => profileKey(id)));
+  const rows = statuses.map(({ device, choice, changedUnixMs }) => ({
+    device,
+    username: deviceUsername(device, settings.deviceProfiles ?? []),
+    name: deviceName(device, settings.deviceProfiles ?? [], { thisComputer: t("httpsThisComputer"), allDevices: t("httpsAllDevices") }),
+    text: t(({ autoTunnel: "httpsStatusAuto", tunnel: "httpsStatusTunnel", inspect: "httpsStatusInspect",
+      undecided: "httpsStatusUndecided", rejecting: "httpsStatusRejecting" } as const)[choice],
+      { time: formatActivityTime(changedUnixMs) })
+      + (excepted.has(device) ? ` ${t(settings.lanAuthEnabled ? "httpsStatusOwnLogin" : "httpsStatusNoLogin")}` : ""),
+    actions: deviceActions(choice).map((action) => ({ action,
+      label: t(action === "tunnel" ? "httpsStatusToTunnel" : choice === "rejecting" ? "httpsStatusKeep" : "httpsStatusRetry") })),
+  }));
+  const note = sharedLoginNote(settings, snapshot.httpsDevices);
+  const warned = note && note.key !== "sharedLoginTunnel" ? t(note.key, { devices: note.devices }) : "";
+  byId("shared-login-note").hidden = !warned;
+  setTextIfChanged(byId("shared-login-note"), warned);
+  const list = byId("https-status-list");
+  const signature = JSON.stringify(rows);
+  if (signature !== httpsStatusSignature) {
+    httpsStatusSignature = signature;
+    const active = document.activeElement as HTMLElement | null;
+    const focused = active && list.contains(active) ? active.dataset.device : undefined;
+    list.replaceChildren(...rows.map(({ device, name, username, text, actions }) => {
+      const row = document.createElement("li");
+      const identity = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = name;
+      const small = document.createElement("small");
+      small.textContent = text;
+      identity.append(title);
+      if (username) {
+        const login = document.createElement("small");
+        login.textContent = t("httpsProfileHelp", { username });
+        identity.append(login);
+      }
+      identity.append(small);
+      const buttons = document.createElement("div");
+      buttons.className = "https-device-actions";
+      buttons.append(...actions.map(({ action, label }) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "secondary-button https-device-action";
+        button.dataset.device = device;
+        button.dataset.action = action;
+        button.textContent = label;
+        button.setAttribute("aria-label", `${label}: ${name}${username ? ` (${username})` : ""}`);
+        return button;
+      }));
+      row.append(identity, buttons);
+      return row;
+    }));
+    if (focused) focusDeviceStatus(focused);
+  }
+  for (const button of list.querySelectorAll<HTMLButtonElement>("button")) button.disabled = busy;
+}
+
+/** The list may have been drawn again, or the device may no longer be in it. */
+function focusDeviceStatus(device: string): void {
+  const button = [...byId("https-status-list").querySelectorAll<HTMLButtonElement>("button")].find((entry) => entry.dataset.device === device);
+  (button ?? byId<HTMLElement>("https-device-scope")).focus({ preventScroll: Boolean(button) });
+}
+
 function renderOfflineControls(): void {
   if (!draft) return;
   if (offlineInputsNeedReset) {
@@ -2114,6 +2554,9 @@ function renderOfflineControls(): void {
   byId<HTMLSelectElement>("cache-mode").disabled = busy;
   byId("offline-mode-note").textContent = t(draft.cacheMode === "offline" ? "offlineActiveNote" : "offlineOnlineNote");
   const error = currentOfflineValidation().error;
+  const inspectOptions = byId("https-inspect-options");
+  // An invalid domain list blocks saving in every mode, so it must stay reachable.
+  inspectOptions.hidden = !inspectionDrafted() && error !== "hosts" && !inspectOptions.contains(document.activeElement);
   byId("offline-settings-error").textContent = error ? offlineErrorText(error) : "";
   for (const id of ["https-mode", "guide-https-mode"]) {
     const option = byId<HTMLSelectElement>(id).querySelector<HTMLOptionElement>('option[value="inspect"]');
@@ -2128,7 +2571,7 @@ function renderOfflineControls(): void {
 
 function hasInvalidPolicy(): boolean {
   if(!draft)return false;
-  if(Object.values(policyInputs).some(input=>parseHostRules(input.value)===null))return true;
+  if(Object.values(policyInputs).some(input=>parsePolicyDomains(input.value)===null))return true;
   const retention=byId<HTMLInputElement>("history-retention").value;
   const offset=byId<HTMLInputElement>("schedule-utc-offset").value;
   if(!/^\d+$/.test(retention)||Number(retention)<1||Number(retention)>366||! /^-?\d+$/.test(offset)||Number(offset)<-720||Number(offset)>840)return true;
@@ -2138,7 +2581,7 @@ function hasInvalidPolicy(): boolean {
 }
 function applyPolicyDraft():void {
   if(!draft)return;
-  for(const [field,input] of Object.entries(policyInputs)) draft[field as keyof typeof policyInputs]=parseHostRules(input.value)!;
+  for(const [field,input] of Object.entries(policyInputs)) draft[field as keyof typeof policyInputs]=parsePolicyDomains(input.value)!;
   draft.historyRetentionDays=Number(byId<HTMLInputElement>("history-retention").value);
   draft.scheduleUtcOffsetMinutes=Number(byId<HTMLInputElement>("schedule-utc-offset").value);
 }
@@ -2154,7 +2597,8 @@ function renderPolicyControls(): void {
   for(const id of ["history-retention","schedule-utc-offset"])byId<HTMLInputElement>(id).disabled=busy;
   const container=byId("profile-editors");
   const signature=JSON.stringify([draft.deviceProfiles,busy]);
-  if(signature!==profileEditorSignature&&!container.contains(document.activeElement)&&!container.querySelector('[data-invalid="true"]')){
+  const editing = container.contains(document.activeElement) || container.querySelector('[data-invalid="true"]');
+  if (signature !== profileEditorSignature && (profileEditorSignature === "" || !editing)) {
     renderProfileEditors(container,draft.deviceProfiles,key=>t(key as Parameters<typeof t>[0]),()=>{markDirty();},busy);
     profileEditorSignature=signature;
   }
@@ -2163,15 +2607,20 @@ function renderPolicyControls(): void {
   byId("policy-settings-error").textContent=hasInvalidPolicy()?t("policyInvalid"):"";
   byId<HTMLButtonElement>("refresh-history").disabled=busy;
   document.querySelectorAll<HTMLButtonElement>("[data-history-export]").forEach(button=>button.disabled=busy);
-  byId<HTMLButtonElement>("import-feed").disabled=busy;
+  const feedsLocked = busy || appliedRefreshFailed || rotationNeedsRefresh;
+  byId<HTMLButtonElement>("import-feed").disabled=feedsLocked;
   byId<HTMLInputElement>("feed-name").disabled=busy;byId<HTMLInputElement>("feed-file").disabled=busy;
   const feeds=byId("feed-list");
-  const feedSignature=JSON.stringify([draft.filterFeeds,busy]);
+  const feedSignature=JSON.stringify([draft.filterFeeds,feedsLocked]);
   if(feedSignature!==feedRenderSignature){
   feeds.replaceChildren();
   for(const feed of draft.filterFeeds){const row=document.createElement("p");row.className="button-row";const name=document.createElement("span");name.textContent=`${feed.name} · ${formatCount(feed.domainsSortedExact.length+feed.domainsSortedWildcard.length)} ${t("feedRules")}`;row.append(name);
-    const remove=document.createElement("button");remove.type="button";remove.className="secondary-button";remove.textContent=t("feedRemove");remove.disabled=busy;
-    remove.addEventListener("click",()=>void runBusy(async()=>{if(dirty&&!await applyDirtyDraft())return;const next=await invoke<AppSnapshot>("remove_filter_feed",{id:feed.id,expectedRevision:draftRevision});syncFromSnapshot(next,true);showNotice(t("feedRemoved"),"success");}));row.append(remove);feeds.append(row);
+    const remove=document.createElement("button");remove.type="button";remove.className="secondary-button";remove.textContent=t("feedRemove");remove.disabled=feedsLocked;
+    remove.addEventListener("click",()=>void runBusy(async()=>{
+      if(appliedRefreshFailed || rotationNeedsRefresh || (dirty && !await applyDirtyDraft()))return;
+      const next=await invoke<AppSnapshot>("remove_filter_feed",{id:feed.id,expectedRevision:draftRevision});
+      syncFromSnapshot(next,true);showNotice(t("feedRemoved"),"success");
+    }));row.append(remove);feeds.append(row);
   }
   feedRenderSignature=feedSignature;
   }
@@ -2195,7 +2644,7 @@ function hasInvalidRouting():boolean {
   const ipv6=/^\[([0-9a-f:]+)\]:([1-9]\d{0,4})$/i.exec(upstream);
   if(!socket&&!ipv6||Number((socket??ipv6)?.[2])>65535)return true;
   if(socket){const octets=socket[1].split(".").map(Number);if(octets.some(n=>n>255)||octets[0]===0||octets[0]===127||octets[0]>=224)return true;}
-  return draft.upstreamProxies.length>4||draft.upstreamProxies.some(parent=>!parent.host||!parseServicePort(String(parent.port))||Boolean(parent.username)!==Boolean(parent.password)||parent.username&&(!/^[\x21-\x7e]{1,128}$/.test(parent.username)||parent.username.includes(":"))||parent.password&&!/^[\x21-\x7e]{1,128}$/.test(parent.password))||Boolean(byId("upstream-editors").querySelector('[data-invalid="true"]'));
+  return draft.upstreamProxies.length>4||draft.upstreamProxies.some(parent=>!parent.host||!parseServicePort(String(parent.port))||Boolean(parent.username)!==Boolean(parent.password)||parent.username&&(!/^[\x21-\x7e]{1,128}$/.test(parent.username)||parent.username.includes(":"))||parent.password&&!/^[\x21-\x7e]{1,256}$/.test(parent.password))||Boolean(byId("upstream-editors").querySelector('[data-invalid="true"]'));
 }
 function applyRoutingDraft():void {
   if(!draft)return;draft.lanDnsPort=Number(byId<HTMLInputElement>("lan-dns-port").value);draft.lanDnsUpstream=byId<HTMLInputElement>("lan-dns-upstream").value;
@@ -2205,7 +2654,7 @@ function renderRoutingControls():void {
   if(routingInputsNeedReset){byId<HTMLInputElement>("lan-dns-port").value=String(draft.lanDnsPort);byId<HTMLInputElement>("lan-dns-upstream").value=draft.lanDnsUpstream;routingInputsNeedReset=false;}
   for(const [id,field] of [["pac-enabled","pacEnabled"],["pac-direct-fallback","pacDirectFallback"],["lan-dns-enabled","lanDnsEnabled"],["upstream-direct-fallback","upstreamDirectFallback"]] as const){const input=byId<HTMLInputElement>(id);input.checked=draft[field];input.disabled=busy;}
   for(const id of ["lan-dns-port","lan-dns-upstream"])byId<HTMLInputElement>(id).disabled=busy;
-  byId("pac-url").textContent=draft.pacEnabled?`PAC: http://${settingsPreviewHost()}:${draft.proxyPort}/proxy.pac`:t("pacDisabled");
+  byId("pac-url").textContent=stopNeedsRefresh?"":draft.pacEnabled?`PAC: http://${settingsPreviewHost()}:${draft.proxyPort}/proxy.pac`:t("pacDisabled");
   const container=byId("upstream-editors");const signature=JSON.stringify([draft.upstreamProxies,busy]);
   if(signature!==upstreamEditorSignature&&(upstreamEditorSignature===""||!container.contains(document.activeElement)&&!container.querySelector('[data-invalid="true"]'))){
     const rawState=new Map(Array.from(container.querySelectorAll<HTMLInputElement>('input[data-editor-key]')).map(input=>[input.dataset.editorKey!,{value:input.value,invalid:input.dataset.invalid==="true"}]));
@@ -2313,11 +2762,29 @@ function renderDevices(): void {
   const inputs = Array.from(container.querySelectorAll<HTMLInputElement>("input"));
   const preserveEditor = container.contains(document.activeElement) || inputs.some((input) => parseDeviceLimitKib(input.value) === null);
   inputs.forEach((input) => { input.disabled = busy; });
-  if (preserveEditor) return;
-  const signature = JSON.stringify([snapshot.stats.clients, snapshot.settings.deniedClientIps, draft.deviceLimits, busy]);
+  const denied = new Set(snapshot.settings.deniedClientIps);
+  const updateAccess = (row: HTMLElement, status: HTMLElement, action: HTMLButtonElement, ip: string) => {
+    const blocked = denied.has(ip);
+    row.dataset.state = blocked ? "denied" : "allowed";
+    // WebKit drops a click when the text under the pointer is replaced, even by the same text.
+    setTextIfChanged(status, blocked ? t("deviceDenied") : t("deviceAllowed"));
+    setTextIfChanged(action, blocked ? t("allowDevice") : t("denyDevice"));
+    action.disabled = busy || appliedRefreshFailed || rotationNeedsRefresh;
+    action.hidden = !canLimitDevice(ip) || Boolean(snapshot?.availableAddresses.some(address => address.ip === ip));
+  };
+  if (preserveEditor) {
+    container.querySelectorAll<HTMLElement>(".device-row").forEach(row => {
+      const action = row.querySelector<HTMLButtonElement>(".device-action");
+      const status = row.querySelector<HTMLElement>(".device-status");
+      if (action && status && row.dataset.ip) updateAccess(row, status, action, row.dataset.ip);
+    });
+    deviceRenderSignature = "";
+    return;
+  }
+  const signature = JSON.stringify([snapshot.stats.clients, snapshot.settings.deniedClientIps, draft.deviceLimits,
+    snapshot.availableAddresses, busy, appliedRefreshFailed, rotationNeedsRefresh]);
   if (signature === deviceRenderSignature) return;
   deviceRenderSignature = signature;
-  const denied = new Set(snapshot.settings.deniedClientIps);
   const byAddress = new Map(
     snapshot.stats.clients.map((client) => [client.ip, client.lastSeenUnixMs] as const),
   );
@@ -2342,10 +2809,9 @@ function renderDevices(): void {
   }
 
   for (const [ip, lastSeenUnixMs] of devices) {
-    const blocked = denied.has(ip);
     const row = document.createElement("article");
     row.className = "device-row";
-    row.dataset.state = blocked ? "denied" : "allowed";
+    row.dataset.ip = ip;
 
     const identity = document.createElement("div");
     identity.className = "device-identity";
@@ -2357,15 +2823,12 @@ function renderDevices(): void {
 
     const status = document.createElement("span");
     status.className = "device-status";
-    status.textContent = blocked ? t("deviceDenied") : t("deviceAllowed");
 
     const action = document.createElement("button");
     action.type = "button";
     action.className = "secondary-button device-action";
-    action.textContent = blocked ? t("allowDevice") : t("denyDevice");
-    action.disabled = busy;
-    action.hidden = !canLimitDevice(ip) || snapshot.availableAddresses.some((address) => address.ip === ip);
-    action.addEventListener("click", () => void setDeviceAllowed(ip, blocked));
+    action.dataset.ip = ip;
+    updateAccess(row, status, action, ip);
 
     const client = snapshot.stats.clients.find((entry) => entry.ip === ip);
     const transfer = document.createElement("small");
@@ -2418,13 +2881,134 @@ function renderDevices(): void {
   }
 }
 
+function isAppliedRefreshFailure(error: unknown): boolean {
+  return (error instanceof Error ? error.message : String(error)).startsWith("HOMEPROXY_SERVICE:applied_refresh_failed:");
+}
+
+function appliedRevision(message: string): string | undefined {
+  return /^HOMEPROXY_SERVICE:applied_refresh_failed:revision=([a-zA-Z0-9:_-]{1,128})$/.exec(message)?.[1];
+}
+
+function clearAppliedFailure(): void {
+  appliedRefreshFailed = false;
+  appliedWithoutWrite = false;
+  appliedNotice = "serviceAppliedRefreshFailed";
+  pendingAccessRevision = null;
+}
+
 async function setDeviceAllowed(ip: string, allowed: boolean): Promise<void> {
-  if (busy) return;
+  await changeAccess({ ip, allowed });
+}
+
+/** Applies at once and keeps pending edits: it is not part of the settings draft. */
+async function setDeviceInspection(device: string, inspect: boolean): Promise<void> {
+  // Disabling the pressed button while busy drops the focus, so remember it here.
+  const active = document.activeElement as HTMLElement | null;
+  const hadFocus = Boolean(active && byId("https-status-list").contains(active));
+  const kept = snapshot?.httpsDevices?.find((entry) => entry.device === device)?.choice === "rejecting";
   await runBusy(async () => {
-    if (!(await applyDirtyDraft())) return;
-    snapshot = await invoke<AppSnapshot>("set_device_allowed", { ip, allowed });
+    syncFromSnapshot(await invoke<AppSnapshot>("set_device_inspection", { device, inspect }));
+    const excepted = snapshot && exceptedProfiles(snapshot.settings, snapshot.httpsDevices).some(({ id }) => profileKey(id) === device);
+    if (excepted && !snapshot?.settings.lanAuthEnabled) {
+      showNotice(t("httpsStatusTunnelWaits"), "warning");
+      return;
+    }
+    showNotice(t(device === UNDECIDED_DEVICES ? "httpsUndecidedDone" : !inspect ? "httpsStatusTunnelDone"
+      : kept ? "httpsStatusInspect" : "httpsStatusRetryDone")
+      + (excepted ? ` ${t("httpsStatusOwnLogin")}` : ""), "success");
+  });
+  const now = document.activeElement;
+  if (hadFocus && (!now || now === document.body)) focusDeviceStatus(device);
+}
+
+async function changeAccess(device?: { ip: string; allowed: boolean }): Promise<void> {
+  if (busy || appliedRefreshFailed || rotationNeedsRefresh) return;
+  if (!device && byId<HTMLButtonElement>("rotate-password").disabled) return;
+  await runBusy(async () => {
+    try {
+      if (!(await applyDirtyDraft())) return;
+    } catch (error) {
+      if (isAppliedRefreshFailure(error)) {
+        appliedNotice = !device ? "settingsSavedWithoutRotation"
+          : device.allowed ? "settingsSavedWithoutAllow" : "settingsSavedWithoutBlock";
+      }
+      throw error;
+    }
+    // Hide the previous key before dispatch. A timeout may follow a committed rotation.
+    if (!device) {
+      rotationNeedsRefresh = true;
+      // A retry after an unknown outcome still compares with the last key known to work.
+      keyBeforeRotation ??= snapshot?.settings.proxyPassword ?? null;
+      renderGuide();
+    }
+    try {
+      snapshot = device
+        ? await invoke<AppSnapshot>("set_device_allowed", { ...device, expectedRevision: draftRevision })
+        : await invoke<AppSnapshot>("rotate_proxy_password", { expectedRevision: draftRevision });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!device && draftRevision && /^HOMEPROXY_SERVICE:(timeout|transport|invalid_response):/.test(message)) {
+        accessBarrier = { revision: draftRevision, notice: "rotationUnverified" };
+      }
+      const revision = appliedRevision(message);
+      if (revision && revision !== "recovery" && revision !== draftRevision) pendingAccessRevision = revision;
+      if (!device && !/^HOMEPROXY_SERVICE:(timeout|transport|invalid_response|applied_refresh_failed):/.test(message)) {
+        // The backend refused the change, so there is no unknown result to wait for.
+        rotationNeedsRefresh = false;
+        // A refused retry says nothing about the earlier attempt that never answered.
+        if (!accessBarrier) {
+          keyBeforeRotation = null;
+          if (isServiceConflict(message)) throw error;
+          // A failed rollback leaves the proxy stopped, but the old key is still the configured one.
+          showNotice(`${translateBackendMessage(message, locale)} ${t("keyUnchanged")}`, "error");
+          return;
+        }
+      }
+      throw error;
+    }
+    keyBeforeRotation = null;
     syncFromSnapshot(snapshot, true);
-    showNotice(allowed ? t("deviceAllowedNotice") : t("deviceDeniedNotice"), "success");
+    const done = t(!device ? "newKeyActive" : device.allowed ? "deviceAllowedNotice" : "deviceDeniedNotice");
+    if (snapshot.settingsBackupStale) showNotice(`${done} ${t("settingsBackupStale")}`, "warning", false);
+    else showNotice(done, device ? "success" : "warning");
+  });
+}
+
+function draftKeyUnavailable(): boolean {
+  return appliedRefreshFailed || rotationNeedsRefresh || stopNeedsRefresh || Boolean(accessBarrier) ||
+    !draft || !draftRevision || draftRevision === "recovery" || !snapshot?.revision || snapshot.revision === "recovery" ||
+    (draftRevision !== snapshot.revision && draft.proxyPassword !== snapshot.settings.proxyPassword);
+}
+
+function draftKeyCopyBlocked(): boolean {
+  return busy || draftKeyUnavailable();
+}
+
+function concealKey(): void {
+  guidePasswordRevealed = false;
+  proxyPasswordInput.type = "password";
+  byId("reveal-password").textContent = t("show");
+}
+
+function renderKeyEditors(): void {
+  if (!draft) return;
+  const unavailable = draftKeyUnavailable();
+  const locked = busy || unavailable;
+  if (unavailable) concealKey();
+  for (const input of [proxyPasswordInput, guideProxyPasswordInput]) {
+    input.disabled = locked;
+    syncTextInput(input, unavailable ? "" : draft.proxyPassword);
+  }
+  for (const id of ["reveal-password", "guide-edit-reveal-key"]) {
+    byId<HTMLButtonElement>(id).disabled = locked;
+  }
+  // An explicit retry uses the original revision, so at most one rotation can commit.
+  const canRetry = !busy && !rotationNeedsRefresh && !appliedRefreshFailed && !stopNeedsRefresh && !snapshotUnavailable &&
+    !dirty && !guideDirty && accessBarrier?.notice === "rotationUnverified" &&
+    snapshot?.revision === accessBarrier.revision && draftRevision === accessBarrier.revision;
+  byId<HTMLButtonElement>("rotate-password").disabled = locked && !canRetry;
+  document.querySelectorAll<HTMLButtonElement>("button[data-copy]").forEach(button => {
+    button.disabled = button.dataset.copy === "proxy-password" ? draftKeyCopyBlocked() : stopNeedsRefresh;
   });
 }
 
@@ -2453,6 +3037,7 @@ function renderGuide(): void {
   );
   const prepared = Boolean(
     running
+    && !draftKeyUnavailable()
     && httpsReady
     && addressAllowed
     && snapshot.settings.lanEnabled
@@ -2460,6 +3045,7 @@ function renderGuide(): void {
     && snapshot.settings.dnsMode === draft.dnsMode
     && snapshot.settings.httpsMode === draft.httpsMode
     && (snapshot.settings.httpsInspectionScope ?? "selectedHosts") === draft.httpsInspectionScope
+    && deviceChoiceSignature(snapshot.settings) === deviceChoiceSignature(draft)
     && snapshot.settings.proxyPort === draft.proxyPort
     && snapshot.settings.socks5Enabled === draft.socks5Enabled
     && (snapshot.settings.socks5UdpEnabled ?? false) === draft.socks5UdpEnabled
@@ -2467,16 +3053,17 @@ function renderGuide(): void {
     && snapshot.settings.lanAuthEnabled === draft.lanAuthEnabled
     && snapshot.settings.proxyUsername === draft.proxyUsername
     && snapshot.settings.proxyPassword === draft.proxyPassword
-    && snapshot.settings.cacheEnabled === guideCacheEnabled
+    && snapshot.settings.cacheEnabled === draft.cacheEnabled
     && (!draft.socks5Enabled || guideSocks5Address())
     && liveAddress,
   );
-  const verified = guideIsVerified();
+  const verified = prepared && guideIsVerified();
 
   document.querySelectorAll<HTMLInputElement>('input[name="guide-connection"]').forEach((input) => {
     input.checked = input.value === guideConnectionMode;
+    input.disabled = busy;
   });
-  const recommended = recommendedLanAddress(snapshot.availableAddresses, guideConnectionMode);
+  const recommended = guideRecommendation(snapshot.availableAddresses);
   const hotspotReady = guideConnectionMode === "hotspot" && Boolean(recommended);
   const hotspotFallback = guideConnectionMode === "hotspot" && guideHotspotFallbackVisible && !recommended;
   setTextIfChanged(
@@ -2508,6 +3095,7 @@ function renderGuide(): void {
     guideConnectionMode === "hotspot" ? t("hotspotAddressOptionsAria") : t("addressOptionsAria"),
   );
   const hotspotActions = byId("guide-hotspot-actions");
+  byId<HTMLButtonElement>("guide-hotspot-fallback").disabled = busy;
   hotspotActions.hidden = guideConnectionMode !== "hotspot" || hotspotReady;
   setTextIfChanged(
     byId("guide-hotspot-fallback"),
@@ -2572,23 +3160,30 @@ function renderGuide(): void {
     button.setAttribute("aria-pressed", String(active));
     button.disabled = busy;
   });
-  guidePrepareButton.disabled = busy || !addressAllowed || Boolean(portError);
+  guidePrepareButton.disabled = busy || stopNeedsRefresh || rotationNeedsRefresh || appliedRefreshFailed || !addressAllowed || Boolean(portError);
   byId<HTMLSelectElement>("guide-https-mode").value = draft.httpsMode ?? "inspect";
   byId<HTMLSelectElement>("guide-https-mode").disabled = busy;
+  renderCertificateState("guide-certificate-state");
+  byId("guide-https-inspect-options").hidden = !inspectionDrafted();
+  renderDeviceScope("guide-");
+  // The certificate is a task only while inspection is on or being turned on.
+  const certificateWanted = (inspecting && otherDevicesInspected(snapshot.settings, snapshot.httpsDevices))
+    || (inspectionDrafted() && otherDevicesInspected(draft, snapshot.httpsDevices));
+  byId("certificate-not-needed").hidden = certificateWanted;
+  setTextIfChanged(byId("certificate-not-needed-copy"), t(inspecting || inspectionDrafted() ? "certificateOthersNotNeededCopy" : "certificateNotNeededCopy"));
+  byId("device-setup-card").hidden = !certificateWanted;
   byId("guide-https-mode-help").textContent = t(!inspectionSupported() || draft.httpsMode === "tunnel" ? "httpsTunnelCopy" : "httpsInspectCopy");
   byId<HTMLSelectElement>("guide-https-inspection-scope").value = draft.httpsInspectionScope;
   byId<HTMLSelectElement>("guide-https-inspection-scope").disabled = busy || !inspectionSupported();
   byId("guide-https-scope-help").textContent = t(draft.httpsInspectionScope === "allSupportedHosts" ? "httpsScopeAllHelp" : "httpsScopeSelectedHelp");
-  guideCacheCheckbox.checked = guideCacheEnabled;
+  guideCacheCheckbox.checked = draft.cacheEnabled;
   guideCacheCheckbox.disabled = busy;
   guideLanAuthCheckbox.checked = draft.lanAuthEnabled;
   syncTextInput(guideProxyUserInput, draft.proxyUsername);
-  syncTextInput(guideProxyPasswordInput, draft.proxyPassword);
+  renderKeyEditors();
   guideProxyPasswordInput.type = guidePasswordRevealed ? "text" : "password";
   guideLanAuthCheckbox.disabled = busy;
   guideProxyUserInput.disabled = busy;
-  guideProxyPasswordInput.disabled = busy;
-  byId<HTMLButtonElement>("guide-edit-reveal-key").disabled = busy;
   byId<HTMLButtonElement>("guide-edit-reveal-key").textContent = guidePasswordRevealed ? t("hide") : t("show");
   byId("guide-open-lan-warning").hidden = draft.lanAuthEnabled;
   guidePrepareButton.textContent = busy
@@ -2603,10 +3198,17 @@ function renderGuide(): void {
   prepareState.dataset.state = prepared ? "ready" : "pending";
   byId("guide-prepared-instructions").hidden = !instructionsReady;
 
-  byId("guide-certificate-note").hidden = !inspecting;
-  byId("guide-verify-copy").textContent = t(inspecting ? "step4Copy" : "step4TunnelCopy");
+  const profilesInspected = otherDevicesInspected(snapshot.settings, snapshot.httpsDevices);
+  const loginNote = inspecting ? sharedLoginNote(snapshot.settings, snapshot.httpsDevices) : null;
+  byId("guide-shared-login-note").hidden = !loginNote;
+  setTextIfChanged(byId("guide-shared-login-copy"), loginNote ? t(loginNote.key, { devices: loginNote.devices }) : "");
+  const computerInspected = !selectsDevices(snapshot.settings) || Boolean(snapshot.settings.httpsInspectThisComputer);
+  byId("guide-certificate-note").hidden = !inspecting || !profilesInspected;
+  setTextIfChanged(byId("guide-verify-copy"), !inspecting || !profilesInspected ? t("step4TunnelCopy")
+    : loginNote?.key === "sharedLoginTunnel" ? t("step4SelectedCopy", { devices: loginNote.devices })
+      : loginNote?.key === "sharedLoginExceptions" ? t("step4ExceptionsCopy", { devices: loginNote.devices }) : t("step4Copy"));
   const hostCertificateState = byId("guide-host-certificate-state");
-  hostCertificateState.hidden = !inspecting;
+  hostCertificateState.hidden = !inspecting || !computerInspected;
   setTextIfChanged(
     hostCertificateState,
     snapshot.tlsInspectionReady ? t("hostCertificateReady") : t("hostCertificateMissing"),
@@ -2630,19 +3232,19 @@ function renderGuide(): void {
     ? details.username || "—"
     : t("loginNotRequired");
   byId("guide-proxy-key").textContent = loginRequired
-    ? guidePasswordRevealed && details.key
+    ? prepared && guidePasswordRevealed && details.key
       ? details.key
       : "••••••••••••••••"
     : t("loginNotRequired");
   const revealKey = byId<HTMLButtonElement>("guide-reveal-key");
   revealKey.textContent = guidePasswordRevealed ? t("hide") : t("show");
-  revealKey.disabled = !prepared || !loginRequired;
+  revealKey.disabled = busy || !prepared || !loginRequired;
   byId<HTMLButtonElement>("guide-edit-access").disabled = busy;
   document.querySelectorAll<HTMLButtonElement>("button[data-guide-copy]").forEach((button) => {
     const credential = button.dataset.guideCopy === "username" || button.dataset.guideCopy === "key";
-    button.disabled = !prepared || (credential && !loginRequired);
+    button.disabled = !prepared || (credential && (busy || !loginRequired));
   });
-  byId<HTMLButtonElement>("guide-copy-all").disabled = !prepared;
+  byId<HTMLButtonElement>("guide-copy-all").disabled = busy || !prepared;
 
   const socksDetails = guideSocks5Details();
   byId("guide-socks5-address").textContent = socksDetails.address || t("turnOnSocks5First");
@@ -2662,7 +3264,7 @@ function renderGuide(): void {
   byId("chat-app-problem-copy").textContent = t("chatAppProblemCopy", {
     port: snapshot.settings.socks5Port,
   });
-  byId<HTMLButtonElement>("guide-copy-socks5").disabled = !prepared || !socksDetails.address;
+  byId<HTMLButtonElement>("guide-copy-socks5").disabled = busy || !prepared || !socksDetails.address;
   byId("guide-socks5-activity").textContent = snapshot.settings.socks5Enabled
     ? t("socks5ConnectionsSinceStart", { count: formatCount(snapshot.stats.socks5Connections) })
     : t("socks5DisabledHelp");
@@ -2740,7 +3342,7 @@ function renderDeviceSetup(): void {
   const prepareButton = byId<HTMLButtonElement>("device-setup-prepare-ca");
   const startButton = byId<HTMLButtonElement>("device-setup-start");
   prepareButton.disabled = busy || !caSupported;
-  startButton.disabled = busy || Boolean(snapshot?.running);
+  startButton.disabled = busy || stopNeedsRefresh || Boolean(snapshot?.running);
 
   // Polling must not rebuild unchanged content: it would re-announce the live region,
   // reset a text selection or the open address menu.
@@ -2761,6 +3363,9 @@ function renderDeviceSetup(): void {
   byId("device-setup-actions").hidden = prepareButton.hidden && startButton.hidden && byId("device-setup-open-settings").hidden;
 
   const ready = state?.kind === "ready" ? state : null;
+  for (const id of ["device-setup-copy-address", "phone-setup-copy-url", "device-setup-copy-fingerprint"]) {
+    byId<HTMLButtonElement>(id).disabled = !ready;
+  }
   const readyState = byId("device-setup-ready-state");
   readyState.hidden = !ready;
   readyState.textContent = ready ? t("deviceSetupReady", { address: ready.ip }) : "";
@@ -2816,6 +3421,7 @@ function renderGuideAddressChoices(): void {
   if (!snapshot) return;
   const renderSignature = JSON.stringify({
     mode: guideConnectionMode,
+    busy,
     selectedIp: guideSelectedIp,
     hotspotFallbackVisible: guideHotspotFallbackVisible,
     addresses: snapshot.availableAddresses,
@@ -2825,7 +3431,7 @@ function renderGuideAddressChoices(): void {
 
   const container = byId<HTMLDivElement>("guide-address-options");
   container.replaceChildren();
-  const recommended = recommendedLanAddress(snapshot.availableAddresses, guideConnectionMode);
+  const recommended = guideRecommendation(snapshot.availableAddresses);
   const visibleAddresses = guideConnectionMode === "hotspot"
     ? recommended
       ? [recommended]
@@ -2854,10 +3460,12 @@ function renderGuideAddressChoices(): void {
       input.value = address.ip;
       input.id = `guide-address-${index}`;
       input.checked = address.ip === guideSelectedIp;
-      input.disabled = !allowed;
+      input.disabled = busy || !allowed;
       input.addEventListener("change", () => {
         if (!input?.checked) return;
+        if (busy) return;
         guideSelectedIp = address.ip;
+        guideDirty = true;
         renderGuide();
         focusGuideStep("guide-step-prepare");
       });
@@ -2956,14 +3564,18 @@ async function beginGuideVerification(): Promise<void> {
 }
 
 async function prepareGuidedSetup(): Promise<void> {
-  if (!snapshot || !draft || busy || !guideSelectedIp) return;
-  const cacheValidation = currentCacheValidation();
-  if (!cacheValidation.ok) { showNotice(cacheErrorText(cacheValidation), "error"); return; }
-  if (validateServicePorts(draft) || hasInvalidDeviceLimits()) return;
-  Object.assign(draft, cacheValidation.values);
-  const wasRunning = snapshot.running;
-  const intendedSettings = structuredClone(draft);
+  if (!snapshot || !draft || busy || stopNeedsRefresh || rotationNeedsRefresh || appliedRefreshFailed || !guideSelectedIp) return;
   const revisionAtPrepare = draftRevision;
+  if (revisionAtPrepare !== snapshot.revision) {
+    render();
+    return;
+  }
+  if (!validateAndApplyDraft()) return;
+  const wasRunning = snapshot.running;
+  const sentGeneration = editGeneration;
+  const previousIps = JSON.stringify(selectedLanIps(draft));
+  const previousLanEnabled = draft.lanEnabled;
+  const intendedSettings = structuredClone(draft);
   const availableIps = new Set(snapshot.availableAddresses.map((address) => address.ip));
   intendedSettings.listenIps = [...new Set([...selectedLanIps(intendedSettings).filter((ip) => availableIps.has(ip)), guideSelectedIp].filter((ip): ip is string => Boolean(ip)))];
   const selectedAddress = snapshot.availableAddresses.find((address) => address.ip === guideSelectedIp);
@@ -2979,9 +3591,24 @@ async function prepareGuidedSetup(): Promise<void> {
     snapshot = await invoke<AppSnapshot>("configure_lan_and_start", {
       settings: intendedSettings,
       listenIp: selectedAddress.ip,
-      cacheEnabled: guideCacheEnabled,
+      cacheEnabled: intendedSettings.cacheEnabled,
       expectedRevision: revisionAtPrepare,
     });
+    confirmedHotspotFallbackIp = guideConnectionMode === "hotspot" && classifyLanAddress(selectedAddress) === "unknown"
+      ? selectedAddress.ip : null;
+    guideDirty = false;
+    if (draft && editGeneration !== sentGeneration) {
+      if (JSON.stringify(selectedLanIps(draft)) === previousIps) {
+        draft.listenIp = snapshot.settings.listenIp;
+        draft.listenIps = [...snapshot.settings.listenIps];
+      }
+      draft.enabled = snapshot.settings.enabled;
+      if (draft.lanEnabled === previousLanEnabled) draft.lanEnabled = snapshot.settings.lanEnabled;
+      draftRevision = snapshot.revision;
+      syncFromSnapshot(snapshot);
+      showNotice(t("newerEditsPending"), "warning");
+      return;
+    }
     syncFromSnapshot(snapshot, true);
     showNotice(wasRunning ? t("settingsSaved") : t("setupPrepared"), "success");
   });
@@ -2995,7 +3622,7 @@ function guideProxyDetails(): { address: string; port: string; username: string;
     address: guideProxyAddress()?.split(":")[0] ?? "",
     port: String(snapshot?.settings.proxyPort ?? DEFAULT_PROXY_PORT),
     username: loginRequired ? snapshot?.settings.proxyUsername ?? "" : "",
-    key: loginRequired ? snapshot?.settings.proxyPassword ?? "" : "",
+    key: loginRequired && !draftKeyCopyBlocked() ? snapshot?.settings.proxyPassword ?? "" : "",
   };
 }
 
@@ -3099,7 +3726,8 @@ function inspectionSupported(): boolean {
 
 function preferredProxyAddress(): string | null {
   if (!snapshot?.running || !snapshot.settings.lanEnabled) return null;
-  return snapshot.proxyAddresses.find((address) => !address.startsWith("127.")) ?? null;
+  return selectedGuideEndpoint(snapshot.proxyAddresses, snapshot.settings.listenIp)
+    ?? snapshot.proxyAddresses.find((address) => !address.startsWith("127.")) ?? null;
 }
 
 function settingsPreviewHost(): string {
@@ -3153,6 +3781,7 @@ function clearSuccessNotice(): void {
 
 function markDirty(): void {
   clearSuccessNotice();
+  editGeneration += 1;
   dirty = true;
   renderDiagnostics();
   byId("settings-savebar").hidden = !byId("settings-page").classList.contains("is-active");
@@ -3160,7 +3789,7 @@ function markDirty(): void {
   byId("endpoint-state").textContent = t("endpointDraft");
   byId<HTMLButtonElement>("copy-http-endpoint").disabled = true;
   byId<HTMLButtonElement>("copy-socks5-endpoint").disabled = true;
-  saveButton.disabled = busy || !currentCacheValidation().ok || Boolean(currentOfflineValidation().error) || hasInvalidPolicy() || hasInvalidRouting() || Boolean(hasInvalidDeviceLimits());
+  saveButton.disabled = busy || !currentCacheValidation().ok || Boolean(currentOfflineValidation().error) || hasInvalidPolicy() || hasInvalidRouting() || Boolean(hasInvalidDeviceLimits()) || appliedRefreshFailed || rotationNeedsRefresh;
 }
 
 async function runBusy(action: () => Promise<void>): Promise<void> {
@@ -3174,7 +3803,18 @@ async function runBusy(action: () => Promise<void>): Promise<void> {
     await action();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    showNotice(translateBackendMessage(message, locale), "error");
+    const conflict = message.startsWith("HOMEPROXY_SERVICE:") && isServiceConflict(message);
+    if (conflict && draftRevision) {
+      accessBarrier = { revision: draftRevision, notice: "serviceConflict" };
+    }
+    if (message.startsWith("HOMEPROXY_SERVICE:applied_refresh_failed:")) {
+      appliedRefreshFailed = true;
+      showNotice(t(appliedNotice), "error", false);
+    } else {
+      // Nothing was pending in a clean window, so do not talk about its edits.
+      showNotice(conflict && !dirty && !guideDirty
+        ? t("actionConflict") : translateBackendMessage(message, locale), "error");
+    }
     // The mutation has settled. Regular polling reconciles backend state without
     // holding the UI lock on a second, potentially unavailable IPC call.
   } finally {
@@ -3202,14 +3842,25 @@ function showNotice(
   autoHide = true,
 ): void {
   const notice = byId<HTMLDivElement>("notice");
+  if (stopNeedsRefresh) {
+    if (!message.includes(stopWarning)) message = `${stopWarning} ${message}`;
+    kind = "error";
+    autoHide = false;
+  }
+  if (appliedRefreshFailed) {
+    const applied = t(appliedNotice);
+    if (!message.includes(applied)) message = `${applied} ${message}`;
+    autoHide = false;
+    kind = "error";
+  }
   notice.textContent = message;
   notice.dataset.source = "action";
   notice.dataset.kind = kind;
   notice.hidden = false;
   if (noticeTimer !== undefined) window.clearTimeout(noticeTimer);
   if (autoHide) {
-    // Service guidance (conflict, permissions) is long; give Linux errors time to be read.
-    const visibleMs = isLinux && kind === "error" ? 20_000 : 4_500;
+    // Conflicts, refused key changes and service guidance are long on both platforms.
+    const visibleMs = kind === "error" ? 20_000 : 4_500;
     noticeTimer = window.setTimeout(() => {
       notice.hidden = true;
     }, visibleMs);
@@ -3306,16 +3957,17 @@ async function refresh(): Promise<void> {
 }
 
 function renderServiceStatus(): void {
-  // A cached snapshot cannot establish whether an unreachable daemon is running.
+  // The old running flag is also stale after an acknowledged Stop without a refresh.
   const running = snapshot?.running ?? false;
-  serviceToggle.classList.toggle("is-on", !snapshotUnavailable && running);
-  serviceToggle.setAttribute("aria-pressed", snapshotUnavailable ? "mixed" : String(running));
-  serviceToggle.disabled = busy || snapshotUnavailable;
-  byId("service-label").textContent = snapshotUnavailable ? t("diagnosticsUnavailable")
-    : busy ? t("working") : running ? t("serviceOn") : t("serviceOff");
+  const unknown = snapshotUnavailable || stopNeedsRefresh;
+  serviceToggle.classList.toggle("is-on", !unknown && running);
+  serviceToggle.setAttribute("aria-pressed", unknown ? "mixed" : String(running));
+  serviceToggle.disabled = busy || (snapshotUnavailable && !stopNeedsRefresh);
+  setTextIfChanged(byId("service-label"), unknown ? t("diagnosticsUnavailable")
+    : busy ? t("working") : running ? t("serviceOn") : t("serviceOff"));
   const guideState = byId("guide-service-state");
-  setTextIfChanged(guideState, snapshotUnavailable ? t("diagnosticsUnavailable") : running ? t("enabled") : t("off"));
-  guideState.dataset.state = !snapshotUnavailable && running ? "ready" : "pending";
+  setTextIfChanged(guideState, unknown ? t("diagnosticsUnavailable") : running ? t("enabled") : t("off"));
+  guideState.dataset.state = !unknown && running ? "ready" : "pending";
 }
 
 function renderDiagnostics(): void {
@@ -3337,7 +3989,7 @@ function renderDiagnostics(): void {
   byId("diagnostics-recovery-pending").textContent = t(snapshotUnavailable || !draft ? "diagnosticsRecoveryUnavailable" : dirty ? "diagnosticsRecoveryPending" : "diagnosticsRecoverySaved");
   const save = byId<HTMLButtonElement>("diagnostics-save-settings");
   save.hidden = !dirty;
-  save.disabled = busy || snapshotUnavailable || !draft;
+  save.disabled = busy || snapshotUnavailable || !draft || appliedRefreshFailed || rotationNeedsRefresh;
   save.textContent = t(busy ? "working" : "saveChanges");
   const exportButton = byId<HTMLButtonElement>("export-diagnostics");
   // Export has its own lifetime: even a stalled snapshot/mutation must leave it usable.

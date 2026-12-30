@@ -2,7 +2,9 @@
 
 **A calm home proxy for the whole household.** HomeProxy runs on one computer at home and lets phones, laptops and TVs on the same network browse through it: ads are blocked, eligible public content is cached and images can be compressed, so the household uses less data. You see what each device does and can limit or block it.
 
-HomeProxy is free and open source. [Čeština](README.cs.md) · [Website](https://homeproxy.thetasigma.io)
+HomeProxy is free and open source. The full source code is at <https://github.com/qxp1X/homeproxy>. HomeProxy is developed with the help of AI: Grok Bot, the T3 orchestrator and coding agents.
+
+[Čeština](README.cs.md) · [Website](https://homeproxy.thetasigma.io) · [Changelog](CHANGELOG.md)
 
 ## Download
 
@@ -25,9 +27,11 @@ cd HomeProxy-Ubuntu-amd64
 
 The installer verifies the checksums and installs two packages: the `homeproxy` system service and the `homeproxy-desktop` app. The service keeps running when the window is closed.
 
+**Updating from 1.3.0:** install the new version over the current one; your settings are kept. If HTTPS inspection is on, it stays on for all devices until you choose otherwise. See the [changelog](CHANGELOG.md) before you update.
+
 ## Connect your devices
 
-Open HomeProxy, start the proxy for your home network and follow the **Getting started** guide. It shows the address, port, user name and access key to enter in the device's proxy settings (on phones and TVs under Wi-Fi), and a QR code for installing the HomeProxy certificate if you turn on HTTPS inspection. Sign-in is required by default, and you can block any device from the app.
+Open HomeProxy, start the proxy for your home network and follow the **Getting started** guide. It shows the address, port, user name and access key to enter in the device's proxy settings (on phones and TVs under Wi-Fi). **You do not need to install a certificate on any device.** Only the optional HTTPS inspection needs one; when you turn it on, the guide adds a QR code for the certificate. Sign-in is required by default, and you can block any device from the app.
 
 The computer running HomeProxy must stay on and awake. Video streaming does not get cheaper, and pages behind a sign-in (such as online banking), cookies and private responses are never cached.
 
@@ -38,11 +42,11 @@ The computer running HomeProxy must stay on and awake. Video streaming does not 
 - **Image compression** to save mobile or metered data.
 - **Traffic overview** with today's savings and per-device activity.
 - **Device limits**: block a device, set quotas and time rules.
-- **Optional HTTPS inspection** for sites you choose. It stays off until you prepare the HomeProxy certificate and trust it on each device; chat and call apps and YouTube always use an encrypted tunnel, and you can add other sites, such as your bank, as exceptions.
+- **Optional HTTPS inspection** for the devices and sites you choose, to save data on encrypted sites too. It is off by default, and blocking, limits and the traffic overview work without it. It needs the HomeProxy certificate on each inspected device; chat and call apps and YouTube always use an encrypted tunnel, and you can add other sites, such as your bank, as exceptions.
 - **Offline preparation** of selected public pages and files.
 - **Diagnostics and automatic recovery** without a terminal.
 
-Nothing is sent anywhere: HomeProxy has no telemetry, account or cloud service.
+HomeProxy has no telemetry, account or cloud service. It uses your system DNS unless you choose encrypted DNS from Cloudflare in Settings. The optional DNS filter for the local network is off by default; when on, it sends queries unencrypted to the DNS server set there, `1.1.1.1:53` (Cloudflare) by default.
 
 ## Documentation
 
@@ -52,12 +56,18 @@ Nothing is sent anywhere: HomeProxy has no telemetry, account or cloud service.
 - [Cache and image savings](docs/cache-and-images.md) (Czech)
 - [Cache limits and protocol scope](docs/cache-controls.md) (Czech)
 - [Long-running connections](docs/connection-resilience.md) (Czech)
-- [Diagnostics and recovery](docs/diagnostics-and-recovery.md) (Czech)
+- [Diagnostics and recovery](docs/diagnostics-and-recovery.md) (Czech, with English sections)
 - [Releasing](docs/releasing.md)
 
 ## Build from source
 
-HomeProxy is a Rust workspace (`crates/`) with a Tauri 2 desktop app (`src-tauri/`) and a TypeScript UI (`src/`). You need Rust stable, Node.js 22 and, on Linux, the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+HomeProxy is a Rust workspace (`crates/`) with a Tauri 2 desktop app (`src-tauri/`) and a TypeScript UI (`src/`). You need Rust stable, Node.js 22 and, on Linux, the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/). On Ubuntu 22.04 or newer:
+
+```sh
+sudo apt install build-essential pkg-config file libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libayatana-appindicator3-dev librsvg2-dev
+```
+
+Then, in a clone of this repository:
 
 ```sh
 npm ci
@@ -75,4 +85,4 @@ HomeProxy is free. If it saves you data or hassle, you can support its developme
 
 ## Security and license
 
-Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). HomeProxy is licensed under the [GNU General Public License v3.0 or later](LICENSE).
+Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). From version 1.4.0, HomeProxy is licensed under the [Apache License 2.0](LICENSE); see also [NOTICE](NOTICE) and the [third-party licenses](THIRD-PARTY-LICENSES.txt). Version 1.3.0 stays under GPL-3.0-or-later.

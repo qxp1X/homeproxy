@@ -288,6 +288,7 @@ async fn https_compression_without_cache_requires_explicit_inspection() {
             Settings {
                 cache_enabled: false,
                 https_mode: mode,
+                https_device_scope: crate::HttpsDeviceScope::AllDevices,
                 https_inspection_scope: scope,
                 https_client_trust_acknowledged: true,
                 https_inspect_hosts: if selected {

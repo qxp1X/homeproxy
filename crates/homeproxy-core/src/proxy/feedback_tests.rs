@@ -30,7 +30,6 @@ async fn public_feedback_matrix() {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let cancellation = CancellationToken::new();
-            let bypass = InspectionBypass::default();
             let hot_cache = Arc::new(AtomicBool::new(cache_enabled));
             let context = ProxyContext {
                 cache_enabled: hot_cache.clone(),
@@ -45,6 +44,7 @@ async fn public_feedback_matrix() {
                     } else {
                         HttpsMode::Tunnel
                     },
+                    https_device_scope: crate::HttpsDeviceScope::AllDevices,
                     dns_mode,
                     cache_enabled,
                     ..Settings::default()
@@ -60,7 +60,6 @@ async fn public_feedback_matrix() {
                 buffer_budget: Arc::new(Semaphore::new(MAX_BUFFERED_BYTES)),
                 host_addresses: Arc::new(HashSet::new()),
                 tls_inspection: tls.clone(),
-                inspection_bypass: bypass,
                 allow_private_destinations: false,
                 cancellation: cancellation.clone(),
                 tasks: TaskTracker::new(),
@@ -76,6 +75,7 @@ async fn public_feedback_matrix() {
                 context.clone(),
             ));
             let handle = ProxyHandle {
+                dns_health: Default::default(),
                 context,
                 cache: handle_cache,
                 cancellation,

@@ -118,7 +118,6 @@ async fn fresh_digest_profile_policy_denial_is_complete_http_and_never_contacts_
                     rustls::RootCertStore::empty(),
                 )
                 .unwrap(),
-                inspection_bypass: InspectionBypass::default(),
             };
             let server_stats = stats.clone();
             let server = tokio::spawn(async move {

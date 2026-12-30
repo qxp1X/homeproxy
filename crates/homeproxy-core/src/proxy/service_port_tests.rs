@@ -1,6 +1,6 @@
 //! Production destination policy stays enabled; only the final socket dial is mapped.
 use super::*;
-async fn read_headers(stream: &mut TcpStream) -> String {
+pub(super) async fn read_headers(stream: &mut TcpStream) -> String {
     timeout(Duration::from_secs(3), async {
         let mut bytes = Vec::new();
         while !bytes.ends_with(b"\r\n\r\n") {
@@ -37,7 +37,6 @@ pub(super) async fn context(directory: &std::path::Path, settings: Settings) -> 
             rustls::RootCertStore::empty(),
         )
         .unwrap(),
-        inspection_bypass: InspectionBypass::default(),
         allow_private_destinations: false,
         cancellation: CancellationToken::new(),
         tasks: TaskTracker::new(),
@@ -48,7 +47,7 @@ pub(super) async fn context(directory: &std::path::Path, settings: Settings) -> 
 
 // A real HTTP socket with an explicit remote peer exercises production auth and
 // admission. Native coverage below additionally uses the real OS peer address.
-async fn proxy_client(
+pub(super) async fn proxy_client(
     context: ProxyContext,
     native_ip: Option<Ipv4Addr>,
 ) -> (TcpStream, tokio::task::JoinHandle<()>) {
@@ -104,6 +103,7 @@ async fn production_service_ports(native_ip: Option<Ipv4Addr>) {
                 directory.path(),
                 Settings {
                     https_mode: HttpsMode::Inspect,
+                    https_device_scope: crate::HttpsDeviceScope::AllDevices,
                     https_client_trust_acknowledged: true,
                     https_inspect_hosts: vec!["example.com".into()],
                     lan_auth_enabled: false,
@@ -201,6 +201,7 @@ async fn service_ports_preserve_auth_private_targets_and_port_denials() {
             Settings {
                 lan_auth_enabled: auth,
                 https_mode: HttpsMode::Inspect,
+                https_device_scope: crate::HttpsDeviceScope::AllDevices,
                 https_client_trust_acknowledged: true,
                 https_inspect_hosts: vec!["example.com".into()],
                 ..Settings::default()
@@ -242,6 +243,7 @@ async fn service_port_inspection_and_device_policy_stay_scoped() {
         directory.path(),
         Settings {
             https_mode: HttpsMode::Inspect,
+            https_device_scope: crate::HttpsDeviceScope::AllDevices,
             https_client_trust_acknowledged: true,
             https_inspect_hosts: vec!["example.com".into()],
             lan_auth_enabled: false,
@@ -253,6 +255,7 @@ async fn service_port_inspection_and_device_policy_stay_scoped() {
     for port in [80, 5060, 8080] {
         assert!(connect_should_bypass_inspection(
             &context,
+            Some(&DeviceKey::Address(peer)),
             peer,
             "example.com",
             port
@@ -261,6 +264,7 @@ async fn service_port_inspection_and_device_policy_stay_scoped() {
     for port in [443, 22, 5222] {
         assert!(!connect_should_bypass_inspection(
             &context,
+            Some(&DeviceKey::Address(peer)),
             peer,
             "example.com",
             port
@@ -268,6 +272,7 @@ async fn service_port_inspection_and_device_policy_stay_scoped() {
     }
     assert!(connect_should_bypass_inspection(
         &context,
+        Some(&DeviceKey::ThisComputer),
         "127.0.0.1".parse().unwrap(),
         "example.com",
         5222

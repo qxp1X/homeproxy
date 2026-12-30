@@ -11,7 +11,10 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -37,7 +40,33 @@ impl AnswerCache {
     }
 }
 pub(crate) type Answers = Arc<Mutex<AnswerCache>>;
+#[derive(Clone, Default)]
+pub(crate) struct DnsHealth(Arc<AtomicUsize>);
+
+impl DnsHealth {
+    pub(crate) fn error(&self) -> Option<String> {
+        (self.0.load(Ordering::Relaxed) != 0)
+            .then(|| "Opakovaná chyba příjmu požadavků DNS. HomeProxy příjem zkouší znovu.".into())
+    }
+
+    // Count each failing socket once. A successful sibling must not clear its error.
+    fn observe(&self, failures: &mut u32, success: bool) {
+        if success {
+            if *failures >= 3 {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+            *failures = 0;
+        } else {
+            *failures = failures.saturating_add(1);
+            if *failures == 3 {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub(crate) struct LanDnsHandle {
+    pub(crate) health: DnsHealth,
     token: CancellationToken,
     join: JoinHandle<()>,
 }
@@ -71,9 +100,10 @@ pub(crate) async fn start(
         listeners.push((udp, tcp));
     }
     let token = parent.child_token();
-    let failure_parent = parent.clone();
     let run_token = token.clone();
     let settings = Arc::new(settings);
+    let health = DnsHealth::default();
+    let workers = health.clone();
     let join = tokio::spawn(async move {
         let slots = Arc::new(Semaphore::new(MAX_ACTIVE));
         let mut tasks = JoinSet::new();
@@ -82,22 +112,34 @@ pub(crate) async fn start(
             let a = answers.clone();
             let p = slots.clone();
             let t = run_token.clone();
+            let h = workers.clone();
             tasks.spawn(async move {
-                serve_udp(udp, s, a, p, t).await;
+                serve_udp(udp, s, a, p, t, h).await;
             });
             let s = settings.clone();
             let a = answers.clone();
             let p = slots.clone();
             let t = run_token.clone();
+            let h = workers.clone();
             tasks.spawn(async move {
-                serve_tcp(tcp, s, a, p, t).await;
+                serve_tcp(tcp, s, a, p, t, h).await;
             });
         }
-        tokio::select! {_=run_token.cancelled()=>{},_=tasks.join_next()=>{run_token.cancel();failure_parent.cancel();}}
+        // An optional DNS worker must never cancel the proxy or its sibling listeners.
+        while !tasks.is_empty() {
+            tokio::select! {
+                _ = run_token.cancelled() => break,
+                _ = tasks.join_next() => {}
+            }
+        }
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     });
-    Ok(Some(LanDnsHandle { token, join }))
+    Ok(Some(LanDnsHandle {
+        token,
+        join,
+        health,
+    }))
 }
 fn allowed_peer(ip: IpAddr) -> bool {
     match ip {
@@ -105,24 +147,102 @@ fn allowed_peer(ip: IpAddr) -> bool {
         IpAddr::V6(_) => false,
     }
 }
+#[cfg(test)]
+thread_local! {
+    static UDP_ERRORS_LEFT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static FAIL_UDP_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_TCP_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+async fn receive(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    #[cfg(test)]
+    if UDP_ERRORS_LEFT.get() != 0 {
+        let left = UDP_ERRORS_LEFT.get() - 1;
+        UDP_ERRORS_LEFT.set(left);
+        return Err(io::Error::from_raw_os_error(if left.is_multiple_of(2) {
+            10054
+        } else {
+            10040
+        }));
+    }
+    #[cfg(test)]
+    if FAIL_UDP_ONCE.replace(false) {
+        return Err(io::Error::from_raw_os_error(10054));
+    }
+    socket.recv_from(buf).await
+}
+
+async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+    #[cfg(test)]
+    if FAIL_TCP_ONCE.replace(false) {
+        return Err(io::ErrorKind::ConnectionAborted.into());
+    }
+    listener.accept().await
+}
+
+// Winsock can report a previous UDP send failure on the next receive.
+// Back off on persistent socket/resource errors without spinning or blocking stop.
+async fn retry_delay(token: &CancellationToken, delay: &mut Duration) {
+    tokio::select! {
+        _ = token.cancelled() => {}
+        _ = tokio::time::sleep(*delay) => {}
+    }
+    *delay = (*delay * 2).min(Duration::from_secs(1));
+}
+
 async fn serve_udp(
     socket: Arc<UdpSocket>,
     settings: Arc<Settings>,
     answers: Answers,
     slots: Arc<Semaphore>,
     token: CancellationToken,
+    health: DnsHealth,
 ) {
+    let mut failures = 0;
     let mut buf = [0u8; MAX_PACKET + 1];
     let mut tasks = JoinSet::new();
+    let mut delay = Duration::from_millis(10);
     loop {
-        tokio::select! {
-            _=token.cancelled()=>break,
-            result=socket.recv_from(&mut buf)=>{let Ok((len,peer))=result else{break};if len>MAX_PACKET||!allowed_peer(peer.ip()){continue}
-              let Ok(permit)=slots.clone().try_acquire_owned()else{continue};let packet=buf[..len].to_vec();let socket=socket.clone();let s=settings.clone();let a=answers.clone();let t=token.clone();
-        tasks.spawn(async move{let _permit=permit;tokio::select!{_=t.cancelled()=>{},response=answer(&packet,peer.ip(),&s,&a,false)=>{if let Some(response)=response{let _=socket.send_to(&response,peer).await;}}}});
-            },
-            Some(_)=tasks.join_next(),if !tasks.is_empty()=>{}
-          }
+        let result = tokio::select! {
+            biased;
+            _ = token.cancelled() => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            result = receive(&socket, &mut buf) => result,
+        };
+        health.observe(&mut failures, result.is_ok());
+        let (len, peer) = match result {
+            Ok(packet) => packet,
+            Err(error) => {
+                if matches!(error.raw_os_error(), Some(10054 | 10040)) {
+                    delay = Duration::from_millis(10);
+                }
+                retry_delay(&token, &mut delay).await;
+                continue;
+            }
+        };
+        delay = Duration::from_millis(10);
+        if len > MAX_PACKET || !allowed_peer(peer.ip()) {
+            continue;
+        }
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let packet = buf[..len].to_vec();
+        let socket = socket.clone();
+        let s = settings.clone();
+        let a = answers.clone();
+        let t = token.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            tokio::select! {
+                _ = t.cancelled() => {}
+                response = answer(&packet, peer.ip(), &s, &a, false) => {
+                    if let Some(response) = response {
+                        let _ = socket.send_to(&response, peer).await;
+                    }
+                }
+            }
+        });
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
@@ -133,14 +253,40 @@ async fn serve_tcp(
     answers: Answers,
     slots: Arc<Semaphore>,
     token: CancellationToken,
+    health: DnsHealth,
 ) {
+    let mut failures = 0;
     let mut tasks = JoinSet::new();
+    let mut delay = Duration::from_millis(50);
     loop {
-        tokio::select! {
-          _=token.cancelled()=>break,
-          result=listener.accept()=>{let Ok((socket,peer))=result else{break};if !allowed_peer(peer.ip()){continue}let Ok(permit)=slots.clone().try_acquire_owned()else{continue};let s=settings.clone();let a=answers.clone();let t=token.clone();tasks.spawn(async move{let _permit=permit;tokio::select!{_=t.cancelled()=>{},_=tcp_session(socket,peer.ip(),s,a)=>{}}});},
-          Some(_)=tasks.join_next(),if !tasks.is_empty()=>{}
+        let result = tokio::select! {
+            biased;
+            _ = token.cancelled() => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            result = accept(&listener) => result,
+        };
+        health.observe(&mut failures, result.is_ok());
+        let Ok((socket, peer)) = result else {
+            retry_delay(&token, &mut delay).await;
+            continue;
+        };
+        delay = Duration::from_millis(50);
+        if !allowed_peer(peer.ip()) {
+            continue;
         }
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let s = settings.clone();
+        let a = answers.clone();
+        let t = token.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            tokio::select! {
+                _ = t.cancelled() => {}
+                _ = tcp_session(socket, peer.ip(), s, a) => {}
+            }
+        });
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
@@ -524,6 +670,94 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         task.abort();
     }
+    #[tokio::test(start_paused = true)]
+    async fn review_winsock_errors_retry_every_ten_ms_and_clear_status_on_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let (upstream, calls, task) = fixture().await;
+        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy_port = http.local_addr().unwrap().port();
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        drop(http);
+        UDP_ERRORS_LEFT.set(6);
+        let handle = crate::proxy::start_proxy(
+            Settings {
+                proxy_port,
+                pac_enabled: true,
+                lan_dns_enabled: true,
+                lan_dns_port: port,
+                lan_dns_upstream: upstream,
+                ..Settings::default()
+            },
+            crate::CacheStore::new(directory.path().join("cache")),
+            Arc::default(),
+            crate::TlsInspection::lazy(directory.path().join("ca.json")),
+        )
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_millis(11)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(UDP_ERRORS_LEFT.get(), 0);
+        assert!(handle.runtime_error().unwrap().contains("DNS"));
+        tokio::time::resume();
+        timeout(Duration::from_secs(4), query_both_transports(port, &calls))
+            .await
+            .unwrap();
+        assert!(handle.runtime_error().is_none());
+        handle.stop().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn transient_dns_errors_preserve_proxy_and_following_queries() {
+        let directory = tempfile::tempdir().unwrap();
+        let (upstream, calls, task) = fixture().await;
+        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy_port = http.local_addr().unwrap().port();
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        drop(http);
+        FAIL_UDP_ONCE.set(true);
+        FAIL_TCP_ONCE.set(true);
+        let handle = crate::proxy::start_proxy(
+            Settings {
+                proxy_port,
+                pac_enabled: true,
+                lan_dns_enabled: true,
+                lan_dns_port: port,
+                lan_dns_upstream: upstream,
+                ..Settings::default()
+            },
+            crate::CacheStore::new(directory.path().join("cache")),
+            Arc::default(),
+            crate::TlsInspection::lazy(directory.path().join("ca.json")),
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(4), async {
+            query_both_transports(port, &calls).await;
+            assert!(!FAIL_UDP_ONCE.get() && !FAIL_TCP_ONCE.get());
+            let mut http = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy_port)).await.unwrap();
+            http.write_all(b"GET http://homeproxy.local/proxy.pac HTTP/1.1\r\nHost: homeproxy.local\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut response = Vec::new();
+            http.read_to_end(&mut response).await.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+        }).await.unwrap();
+        handle.stop().await;
+        task.abort();
+    }
+
     #[tokio::test]
     async fn udp_and_tcp_listeners_serve_real_queries_and_stop() {
         let (upstream, calls, task) = fixture().await;
@@ -544,6 +778,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        query_both_transports(port, &calls).await;
+        assert!(!token.is_cancelled());
+        handle.stop().await;
+        assert!(!token.is_cancelled());
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_err());
+        task.abort();
+    }
+    async fn query_both_transports(port: u16, calls: &AtomicUsize) {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket
             .send_to(
@@ -569,11 +813,6 @@ mod tests {
         stream.read_exact(&mut response).await.unwrap();
         assert_eq!(Message::from_vec(&response).unwrap().metadata.id, 21);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        handle.stop().await;
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-            .await
-            .is_err());
-        task.abort();
     }
     #[tokio::test]
     async fn malformed_update_queries_are_rejected_before_dial() {

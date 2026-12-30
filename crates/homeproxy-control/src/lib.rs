@@ -42,9 +42,22 @@ pub enum Command {
     ConfigCheck,
     Credentials,
     RotatePassword,
+    RotatePasswordIfCurrent {
+        expected_revision: String,
+    },
     SetDeviceAllowed {
         ip: String,
         allowed: bool,
+    },
+    SetDeviceAllowedIfCurrent {
+        ip: String,
+        allowed: bool,
+        expected_revision: String,
+    },
+    /// Runtime decision about one device; it is not a settings change.
+    SetDeviceInspection {
+        device: String,
+        inspect: bool,
     },
     ClearCache,
     OfflinePreparationStatus,
@@ -310,6 +323,27 @@ fn connection_error(error: io::Error) -> ControlError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_access_changes_require_a_revision_and_keep_the_cli_wire_format() {
+        for mut command in [
+            serde_json::json!({"method":"rotate_password"}),
+            serde_json::json!({"method":"set_device_allowed","ip":"192.168.1.50","allowed":true}),
+        ] {
+            let request = |command: &Value| {
+                serde_json::from_value::<Request>(
+                    serde_json::json!({"version": VERSION, "command": command}),
+                )
+            };
+            assert!(request(&command).is_ok());
+            let method = command["method"].as_str().unwrap();
+            command["method"] = Value::String(format!("{method}_if_current"));
+            assert!(request(&command).is_err());
+            command["expected_revision"] = Value::String("test:1".into());
+            assert!(request(&command).is_ok());
+        }
+    }
+
     #[test]
     fn transfer_reset_has_an_exact_wire_shape() {
         let request = serde_json::to_value(Request {

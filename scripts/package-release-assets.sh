@@ -16,6 +16,8 @@ cd "$repo_root"
 bundle_name=HomeProxy-Ubuntu-amd64
 stable_tarball="$bundle_name.tar.gz"
 stable_installer=HomeProxy-Setup-x64.exe
+# Shipped in every package and in the Ubuntu bundle.
+license_files=(LICENSE NOTICE THIRD-PARTY-LICENSES.txt)
 work=
 trap '[[ -z $work ]] || rm -rf -- "$work"' EXIT
 
@@ -120,6 +122,13 @@ check_deb() {
      $(dpkg-deb --field "$deb" Version) == "$version" &&
      $(dpkg-deb --field "$deb" Architecture) == amd64 ]] ||
     die "$deb is not $package $version for amd64"
+  local name path
+  for name in "${license_files[@]}"; do
+    path="./usr/share/doc/$package/$name"
+    [[ $name == LICENSE ]] && path="./usr/share/doc/$package/copyright"
+    dpkg-deb --fsys-tarfile "$deb" | tar -xO "$path" 2>/dev/null | cmp -s -- - "$name" ||
+      die "$deb does not contain the current $name"
+  done
 }
 
 package_linux() {
@@ -140,6 +149,8 @@ package_linux() {
   copy_asset "$server" "$bundle/${server##*/}" 644
   copy_asset "$desktop" "$bundle/${desktop##*/}" 644
   copy_asset packaging/linux/install-bundle.sh "$bundle/install.sh" 755
+  local name
+  for name in "${license_files[@]}"; do copy_asset "$name" "$bundle/$name" 644; done
   (cd "$bundle" && sha256sum -- "${server##*/}" "${desktop##*/}" >SHA256SUMS && chmod 644 SHA256SUMS)
 
   # Reproducible archive: fixed order, owner and timestamps.
@@ -195,13 +206,16 @@ finalize() {
   work=$(mktemp -d)
   listing=$(tar -tvzf "$dir/$stable_tarball" | awk '{ print substr($1, 1, 1), $NF }' | LC_ALL=C sort)
   expected_listing=$(printf '%s\n' "d $bundle_name/" "- $bundle_name/SHA256SUMS" "- $bundle_name/install.sh" \
-    "- $bundle_name/$server" "- $bundle_name/$desktop" | LC_ALL=C sort)
+    "- $bundle_name/$server" "- $bundle_name/$desktop" "${license_files[@]/#/- $bundle_name/}" | LC_ALL=C sort)
   [[ $listing == "$expected_listing" ]] || die "unexpected $stable_tarball layout:"$'\n'"$listing"
   tar -xzf "$dir/$stable_tarball" -C "$work" --no-same-owner
   (cd "$work/$bundle_name" && sha256sum --check --strict --quiet SHA256SUMS) || die 'bundle SHA256SUMS does not verify'
   cmp -s -- "$work/$bundle_name/$server" "$dir/$server" || die "bundled $server differs from the release asset"
   cmp -s -- "$work/$bundle_name/$desktop" "$dir/$desktop" || die "bundled $desktop differs from the release asset"
   cmp -s -- "$work/$bundle_name/install.sh" packaging/linux/install-bundle.sh || die 'bundled install.sh is not packaging/linux/install-bundle.sh'
+  for name in "${license_files[@]}"; do
+    cmp -s -- "$work/$bundle_name/$name" "$name" || die "bundled $name differs from the source"
+  done
   [[ -x $work/$bundle_name/install.sh ]] || die 'bundled install.sh is not executable'
 
   (cd "$dir" && sha256sum -- "${assets[@]}" >SHA256SUMS.txt)
@@ -213,8 +227,12 @@ finalize() {
       sed -nE 's#\.git$##; s#^(https://github\.com/|git@github\.com:)([^/]+/[^/]+)$#\2#p')
   fi
   [[ $repository =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die 'set GITHUB_REPOSITORY=owner/repo'
-  local notes
+  # The manifest is the only place that names the license.
+  local license notes
+  license=$(sed -nE 's/^license = "([^"]+)"$/\1/p' Cargo.toml)
+  [[ -n $license && $(node -p 'require("./package.json").license') == "$license" ]] || die 'Cargo.toml and package.json disagree on the license'
   notes=$(<.github/release-notes.md)
+  notes=${notes//'{{LICENSE}}'/$license}
   notes=${notes//'{{VERSION}}'/$version}
   notes=${notes//'{{TAG}}'/$tag}
   notes=${notes//'{{REPOSITORY}}'/$repository}
