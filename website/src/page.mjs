@@ -1,13 +1,38 @@
 // The single page template. Both /cs/ and /en/ are rendered from here with
 // their dictionary; nothing language-specific lives in this file.
-import { html, inline, safeHref } from '../scripts/lib/render.mjs';
+import { formatSize } from '../scripts/lib/release.mjs';
+import { html, inline, raw, safeHref } from '../scripts/lib/render.mjs';
 import { brandMark, diagram, icon, sprite } from './icons.mjs';
 
 function placeholder(text, className = '') {
   return html`<span class="placeholder ${className}" data-placeholder>${text}</span>`;
 }
 
-function head({ t, lang, site, assets, page }) {
+// Facts for search engines; everything here is also visible on the page.
+function structuredData({ t, lang, site, release, assets }) {
+  const data = {
+    '@context': 'https://schema.org',
+    '@type': 'SoftwareApplication',
+    name: 'HomeProxy',
+    description: t.meta.description,
+    url: `${site.siteUrl}/${lang}/`,
+    image: `${site.siteUrl}${assets.og[lang]}`,
+    inLanguage: lang,
+    applicationCategory: 'UtilitiesApplication',
+    operatingSystem: `${t.download.windows.req}; ${t.download.ubuntu.req}`,
+    softwareVersion: release.version,
+    downloadUrl: Object.values(release.files).map(file => file.url),
+    releaseNotes: release.changelog,
+    isAccessibleForFree: true,
+    offers: { '@type': 'Offer', price: 0, priceCurrency: 'USD' },
+    author: { '@type': 'Organization', name: site.author.name, url: site.author.url },
+    sameAs: site.repo,
+    ...(site.license.url ? { license: site.license.url } : {}),
+  };
+  return raw(`<script type="application/ld+json">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>`);
+}
+
+function head({ t, lang, site, release, assets, page }) {
   const other = site.locales.filter(code => code !== lang);
   const url = `${site.siteUrl}/${lang}/`;
   const og = `${site.siteUrl}${assets.og[lang]}`;
@@ -42,6 +67,7 @@ ${other.map(code => html`<meta property="og:locale:alternate" content="${page.di
 <meta name="twitter:description" content="${t.meta.description}">
 <meta name="twitter:image" content="${og}">
 <meta name="twitter:image:alt" content="${t.meta.ogAlt}">
+${structuredData({ t, lang, site, release, assets })}
 </head>`;
 }
 
@@ -82,7 +108,7 @@ function sectionHead(id, s) {
 
 // Three grid children so narrow screens can show the diagram between the lead
 // and the download buttons, while wide screens keep it beside the copy.
-function hero({ t, site }) {
+function hero({ t, lang, site, release }) {
   const h = t.hero;
   return html`<section class="hero" aria-labelledby="hero-title">
   <div class="wrap hero-grid">
@@ -95,11 +121,14 @@ function hero({ t, site }) {
     <div class="hero-actions">
       <p class="cta-mobile">${icon('computer')}<span>${h.mobileNote} <a href="#download">${h.mobileLink}</a></span></p>
       <div class="cta" role="group" aria-label="${h.ctaLabel}">
-        <a class="btn btn-os btn-windows" href="${safeHref(site.downloads.windows.url)}" data-os-button="windows">${icon('windows')}<span>${h.windows}</span></a>
-        <a class="btn btn-os btn-ubuntu" href="${safeHref(site.downloads.ubuntu.url)}" data-os-button="ubuntu">${icon('ubuntu')}<span>${h.ubuntu}</span></a>
+        <a class="btn btn-os btn-windows" href="${safeHref(release.files.windows.url)}" data-os-button="windows">${icon('windows')}<span>${h.windows}</span></a>
+        <a class="btn btn-os btn-ubuntu" href="${safeHref(release.files.ubuntu.url)}" data-os-button="ubuntu">${icon('ubuntu')}<span>${h.ubuntu}</span></a>
       </div>
-      <p class="cta-note" data-note data-note-windows="${h.noteWindows}" data-note-ubuntu="${h.noteUbuntu}" data-note-linux="${h.noteLinux}" data-note-mac="${h.noteMac}">${h.noteDefault}</p>
-      <p class="hero-source"><a href="${safeHref(site.repo)}">${icon('github')}<span>${h.source}</span></a></p>
+      <p class="cta-note">${h.version.replace('{version}', release.version)} · <span data-note data-note-windows="${h.noteWindows}" data-note-ubuntu="${h.noteUbuntu}" data-note-linux="${h.noteLinux}" data-note-mac="${h.noteMac}">${h.noteDefault}</span></p>
+      <div class="hero-source">
+        <a class="btn btn-source" href="${safeHref(site.repo)}">${icon('github')}<span>${h.source}</span></a>
+        <p>${h.openSource}${site.license.name ? html` <a href="${safeHref(site.license.url)}">${t.footer.license.replace('{license}', licenseLabel(site, lang))}</a>` : ''}</p>
+      </div>
     </div>
   </div>
 </section>`;
@@ -207,7 +236,8 @@ function how({ t }) {
 </section>`;
 }
 
-function downloadCard(os, copy, download, t) {
+function downloadCard(os, copy, { t, lang, release }) {
+  const file = release.files[os];
   return html`<article class="dl-card" data-os-card="${os}" aria-labelledby="dl-${os}">
         <div class="dl-head">
           <span class="dl-logo">${icon(os)}</span>
@@ -217,22 +247,30 @@ function downloadCard(os, copy, download, t) {
           </div>
           <p class="dl-rec">${t.download.recommended}</p>
         </div>
-        <a class="btn btn-os btn-${os} btn-block" href="${safeHref(download.url)}" data-os-button="${os}">${icon('download', 'icon icon-download')}<span>${copy.button}</span></a>
-        <p class="dl-file">${download.file}</p>
+        <a class="btn btn-os btn-${os} btn-block" href="${safeHref(file.url)}" data-os-button="${os}">${icon('download', 'icon icon-download')}<span>${copy.button}</span></a>
+        <p class="dl-file"><span>${file.name}</span> <span>${[t.hero.version.replace('{version}', release.version), file.bytes && formatSize(file.bytes, lang)].filter(Boolean).join(' · ')}</span></p>
         <ol class="dl-steps" aria-label="${t.download.stepsLabel}">
           ${copy.steps.map(step => html`<li>${inline(step)}</li>`)}
         </ol>
       </article>`;
 }
 
-function download({ t, site }) {
-  const d = t.download;
+function verifyFile(label, command, file) {
+  return html`<dt>${label}</dt>
+            <dd><code>${command} ${file.name}</code></dd>
+            <dd class="checksum"><code>${file.sha256 ?? placeholder('SHA-256')}</code></dd>`;
+}
+
+function download(ctx) {
+  const { t, release } = ctx;
+  const { windows, ubuntu } = release.files;
+  const d = { ...t.download, lead: t.download.lead.replace('{version}', release.version) };
   return html`<section class="section download" id="download" aria-labelledby="download-title">
   <div class="wrap">
     ${sectionHead('download', d)}
     <div class="dl-grid">
-      ${downloadCard('windows', d.windows, site.downloads.windows, t)}
-      ${downloadCard('ubuntu', d.ubuntu, site.downloads.ubuntu, t)}
+      ${downloadCard('windows', d.windows, ctx)}
+      ${downloadCard('ubuntu', d.ubuntu, ctx)}
     </div>
     <div class="dl-more">
       <details class="verify" id="verify">
@@ -240,14 +278,19 @@ function download({ t, site }) {
         <div class="verify-body">
           <p>${d.verifyText}</p>
           <dl>
-            <dt>${d.verifyWindows}</dt>
-            <dd><code>Get-FileHash .\\${site.downloads.windows.file}</code></dd>
-            <dt>${d.verifyUbuntu}</dt>
-            <dd><code>sha256sum ${site.downloads.ubuntu.file}</code></dd>
+            ${verifyFile(d.verifyWindows, 'Get-FileHash', windows)}
+            ${verifyFile(d.verifyUbuntu, 'sha256sum', ubuntu)}
           </dl>
         </div>
       </details>
-      <p class="all-files"><a href="${safeHref(site.releases)}">${d.allFiles}</a></p>
+      <p class="all-files"><a href="${safeHref(release.page)}">${d.allFiles}</a></p>
+    </div>
+    <div class="news" id="news">
+      <h3>${d.news.title.replace('{version}', release.version)}</h3>
+      <ul class="news-list">
+        ${d.news.items.map(item => html`<li>${icon('check')}<p>${inline(item)}</p></li>`)}
+      </ul>
+      <p class="news-update">${inline(d.news.update, { changelog: release.changelog })}</p>
     </div>
   </div>
 </section>`;

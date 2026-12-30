@@ -5,22 +5,8 @@
   "repo": "https://github.com/qxp1X/homeproxy",
   "releases": "https://github.com/qxp1X/homeproxy/releases/latest",
   "issues": "https://github.com/qxp1X/homeproxy/issues",
-  "downloads": {
-    "windows": {
-      "url": "https://github.com/qxp1X/homeproxy/releases/latest/download/HomeProxy-Setup-x64.exe",
-      "file": "HomeProxy-Setup-x64.exe"
-    },
-    "ubuntu": {
-      "url": "https://github.com/qxp1X/homeproxy/releases/latest/download/HomeProxy-Ubuntu-amd64.tar.gz",
-      "file": "HomeProxy-Ubuntu-amd64.tar.gz"
-    }
-  },
   "author": { "name": "Theta Sigma", "url": "https://thetasigma.io/" },
-  "license": {
-    "name": "Apache-2.0",
-    "url": "https://github.com/qxp1X/homeproxy/blob/main/LICENSE",
-    "label": { "cs": "Apache 2.0", "en": "Apache License 2.0" }
-  },
+  "license": "Apache-2.0",
   "donate": {
     "enabled": true,
     "url": "https://github.com/sponsors/qxp1X",

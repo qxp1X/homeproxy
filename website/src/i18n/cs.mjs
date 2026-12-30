@@ -29,6 +29,7 @@ export default {
     ctaLabel: 'Stáhnout HomeProxy',
     mobileNote: 'HomeProxy patří na počítač. Telefon se k němu pak připojí přes domácí Wi‑Fi.',
     mobileLink: 'Jak nainstalovat na počítač',
+    version: 'Verze {version}',
     windows: 'Stáhnout pro Windows',
     ubuntu: 'Stáhnout pro Ubuntu',
     recommended: 'pro tento počítač',
@@ -38,6 +39,7 @@ export default {
     noteLinux: 'Balíček je pro Ubuntu 22.04 a novější (amd64).',
     noteMac: 'Pro macOS zatím verzi nemáme. HomeProxy nainstalujte na počítač s Windows nebo Ubuntu.',
     source: 'Zdrojový kód na GitHubu',
+    openSource: 'HomeProxy je open source, celý kód si můžete projít.',
     diagramLabel: 'Schéma: telefon, notebook a televize chodí na internet přes počítač s HomeProxy, který cestou zastaví reklamy.',
     diagram: {
       tv: 'Televize',
@@ -58,7 +60,7 @@ export default {
       { icon: 'ads', tone: 'mint', title: 'Méně reklam bez aplikací', text: 'Blokování platí pro každé zařízení, které se přes HomeProxy připojí. Do telefonu ani televize nic neinstalujete.' },
     ],
     edgeTitle: 'Čím je jiný',
-    edge: ['Žádná aplikace v telefonu ani v televizi', 'Žádný účet, cloud ani telemetrie', 'Úspora změřená, ne odhadnutá', 'HTTPS kontroluje, jen když to sami zapnete'],
+    edge: ['Žádná aplikace v telefonu ani v televizi', 'Žádný účet, cloud ani telemetrie', 'Úspora změřená, ne odhadnutá', 'Bez certifikátu v zařízeních, kontrola HTTPS je volitelná'],
   },
   features: {
     kicker: 'Funkce',
@@ -81,7 +83,7 @@ export default {
           { icon: 'traffic', tone: 'ink', title: 'Přehled provozu', text: 'Kdo je připojený, kolik odeslal a stáhl a co se právě děje. Adresy konkrétních stránek, cookies ani hesla se nezaznamenávají.' },
           { icon: 'devices', tone: 'ink', title: 'Limity a zákaz zařízení', text: 'Zařízení můžete zpomalit, dát mu denní nebo měsíční kvótu a časová pravidla, nebo mu přístup úplně zakázat. Zákaz platí i po restartu.' },
           { icon: 'key', tone: 'ink', title: 'Jen pro přihlášená zařízení', text: 'Ostatní zařízení se přihlašují jménem a přístupovým klíčem, takže proxy nepoužije každý, kdo se dostane do vaší Wi‑Fi.' },
-          { icon: 'lock', tone: 'ink', title: 'Kontrola HTTPS, jen když chcete', text: 'Šifrovaný provoz jde ve výchozím stavu tunelem a HomeProxy do něj nevidí. Úsporu i na HTTPS webech zapnete sami, a jen na zařízeních, která vyberete a která mají certifikát HomeProxy.' },
+          { icon: 'lock', tone: 'ink', title: 'Kontrola HTTPS, jen když chcete', text: 'Šifrovaný provoz jde ve výchozím stavu tunelem a HomeProxy do něj nevidí. Úsporu i na HTTPS webech zapnete sami, třeba jen pro vybraná zařízení. Certifikát HomeProxy pak potřebují jen ta.' },
         ],
       },
       {
@@ -89,7 +91,7 @@ export default {
         items: [
           { icon: 'power', tone: 'ink', title: 'Běží i se zavřeným oknem', text: 'Proxy pracuje dál, i když okno aplikace zavřete. Na Ubuntu jako systémová služba, na Windows z oznamovací oblasti.' },
           { icon: 'heal', tone: 'ink', title: 'Diagnostika a obnova', text: 'HomeProxy sám hlídá, jestli proxy funguje, a při potížích ji obnoví. Bez terminálu a bez restartu počítače.' },
-          { icon: 'qr', tone: 'ink', title: 'Průvodce připojením', text: 'Krok za krokem vás provede nastavením telefonu, počítače i televize. Certifikát na ně instalovat nemusíte.' },
+          { icon: 'qr', tone: 'ink', title: 'Průvodce připojením', text: 'Krok za krokem vás provede nastavením telefonu, počítače i televize. Certifikát na ně ve výchozím nastavení instalovat nemusíte.' },
           { icon: 'offline', tone: 'ink', title: 'Příprava na výpadek', text: 'Vybrané veřejné soubory si stáhnete předem a pak je máte po ruce, i když internet nejde.' },
         ],
       },
@@ -105,7 +107,7 @@ export default {
     next: 'Další snímek',
     items: [
       { id: 'home', title: 'Domov', text: 'Velké číslo nahoře ukazuje, kolik HomeProxy ušetřil. Pod ním reklamy, obrázky, cache a adresa, kterou zadáte do zařízení.', alt: 'Hlavní obrazovka HomeProxy: ušetřená data, počet zablokovaných reklamních serverů, úspora z obrázků a cache a adresa pro zařízení.' },
-      { id: 'guide', title: 'Připojení zařízení', text: 'Běžné připojení žádný certifikát nechce. Jen když si zapnete kontrolu HTTPS, stáhne si ho telefon přes QR kód přímo z HomeProxy v domácí síti.', alt: 'Průvodce HomeProxy s adresou počítače a volitelným postupem pro certifikát s QR kódem.' },
+      { id: 'guide', title: 'Připojení zařízení', text: 'Průvodce nastaví přístup pro další zařízení a certifikát přitom nepotřebujete. Postup s QR kódem pro jeho stažení ukáže, jen když si zapnete kontrolu HTTPS.', alt: 'Průvodce HomeProxy: režim bez kontroly HTTPS a bez certifikátu, poznámka „Certifikát není potřeba“ a přihlášení pro další zařízení.' },
       { id: 'settings', title: 'Připojení a úspora', text: 'Vyberete adresu tohoto počítače, povolíte další zařízení a nastavíte, jak se má šetřit.', alt: 'Nastavení HomeProxy: povolení dalších zařízení, výběr adresy v domácí síti a porty služeb.' },
       { id: 'devices', title: 'Profily zařízení', text: 'Každé zařízení může mít vlastní přihlášení, limit rychlosti, denní nebo měsíční kvótu a časová pravidla.', alt: 'Profil zařízení Telefon v HomeProxy s přihlašovacími údaji, limity rychlosti a měsíční kvótou.' },
     ],
@@ -123,7 +125,7 @@ export default {
   download: {
     kicker: 'Stáhnout',
     title: 'Stáhněte si HomeProxy zdarma',
-    lead: 'Bez účtu, bez předplatného a bez reklam. Odkazy vedou vždy na nejnovější vydání.',
+    lead: 'Bez účtu, bez předplatného a bez reklam. Aktuální verze je {version}.',
     recommended: 'Doporučeno pro tento počítač',
     stepsLabel: 'Instalace',
     windows: {
@@ -131,8 +133,8 @@ export default {
       req: 'Windows 10 a 11, 64bitové',
       button: 'Stáhnout pro Windows',
       steps: [
-        'Spusťte stažený instalátor a povolte mu změny v zařízení.',
-        'Pokud Windows zobrazí „Systém Windows ochránil váš počítač“, klikněte na **Další informace** a pak **Přesto spustit**. [Proč to Windows dělá](#faq-windows)',
+        'Spusťte stažený instalátor. Není digitálně podepsaný, Windows proto upozorní na neznámého vydavatele: klikněte na **Další informace** a pak **Přesto spustit**. [Víc o varování](#faq-windows)',
+        'Povolte mu změny v zařízení a dokončete instalaci.',
         'HomeProxy se pak spouští sám po přihlášení. Když okno skryjete, poběží dál v oznamovací oblasti.',
       ],
     },
@@ -147,10 +149,21 @@ export default {
       ],
     },
     verifyTitle: 'Jak ověřit stažený soubor',
-    verifyText: 'Kontrolní součty (SHA‑256) všech souborů jsou na stránce vydání. Spočítejte součet staženého souboru a porovnejte ho se zveřejněným.',
+    verifyText: 'Spočítejte kontrolní součet (SHA‑256) staženého souboru a porovnejte ho s hodnotou pod příkazem. Na velikosti písmen nezáleží.',
     verifyWindows: 'Windows (PowerShell)',
     verifyUbuntu: 'Ubuntu (terminál)',
     allFiles: 'Všechny soubory a kontrolní součty na GitHubu',
+    news: {
+      title: 'Novinky ve verzi {version}',
+      items: [
+        '**Certifikát není potřeba.** Ve výchozím nastavení ho neinstalujete na telefon, televizi ani počítač.',
+        '**Kontrola HTTPS po zařízeních.** Zapnete ji jen tam, kde ji chcete. Ostatní zařízení používají šifrovaný tunel.',
+        '**Vypnutí zůstane vypnutím.** Proxy se zastaví, i když se nastavení zrovna nepodaří uložit.',
+        '**Méně výpadků připojení.** Přihlášená zařízení se po restartu znovu připojí bez zadávání klíče.',
+        '**Limity platí i s domácím klíčem.** Zařízení přiřazené k profilu podle IP adresy se teď řídí jeho pravidly, i když se přihlásí společným klíčem.',
+      ],
+      update: 'Aktualizujete? Uložené nastavení zůstane a už zapnutá kontrola HTTPS platí dál pro všechna zařízení, dokud si nevyberete jinak. Nabídne‑li instalátor ve Windows odinstalaci současné verze, zvolte **Neodinstalovat**. [Úplný seznam změn]({changelog})',
+    },
   },
   faq: {
     title: 'Časté otázky',
@@ -158,11 +171,12 @@ export default {
       { id: 'free', q: 'Je HomeProxy opravdu zdarma?', a: 'Ano. Stažení i používání je zdarma, bez předplatného, reklam a bez účtu.', donate: 'Pokud vám pomáhá, můžete dobrovolně [přispět na další vývoj](#support).' },
       { id: 'open-source', q: 'Je to open source?', a: 'Ano. Celý zdrojový kód je veřejně na [GitHubu]({repo}) pod licencí {license}. Můžete si ho projít, sestavit sami nebo nahlásit chybu.' },
       { id: 'https', q: 'Je to bezpečné? Co HTTPS a bankovnictví?', a: 'Šifrovaný provoz (HTTPS) jde ve výchozím stavu tunelem a HomeProxy do něj nevidí – spojení jen propustí, nebo ho zastaví, když míří na reklamní server. Kontrolu HTTPS, díky které se šetří i na šifrovaných webech, musíte výslovně zapnout pro vybraná zařízení a na každém z nich potvrdit důvěru v certifikát HomeProxy. Chatovací aplikace, hovory a YouTube jdou i potom tunelem a banku nebo jiný web snadno přidáte mezi výjimky. Přihlášené stránky a cookies se nikdy neukládají. Samotná proxy je chráněná jménem a klíčem.' },
-      { id: 'windows', q: 'Proč Windows při instalaci varuje?', a: 'Instalátor zatím není podepsaný certifikátem vydavatele, takže ho filtr SmartScreen nezná a upozorní na neznámého vydavatele. Chcete‑li mít jistotu, že soubor nikdo nezměnil, porovnejte jeho [kontrolní součet](#verify) se součtem na stránce vydání. Potom zvolte **Další informace** → **Přesto spustit**.' },
+      { id: 'certificate', q: 'Musím do telefonu nebo televize instalovat certifikát?', a: 'Ne. Ve výchozím nastavení HomeProxy žádný certifikát nepotřebuje, ani na telefonu, ani na televizi, ani na počítači. Potřebují ho jen zařízení, pro která sami zapnete kontrolu HTTPS. Můžete ji zapnout třeba jen pro jeden notebook a ostatní zařízení nechat beze změny.' },
+      { id: 'windows', q: 'Proč Windows při instalaci varuje?', a: 'Instalátor není digitálně podepsaný, takže ho filtr SmartScreen nezná a upozorní na neznámého vydavatele. Chcete‑li mít jistotu, že soubor nikdo nezměnil, porovnejte jeho [kontrolní součet](#verify). Potom zvolte **Další informace** → **Přesto spustit**.' },
       { id: 'awake', q: 'Musí počítač s HomeProxy pořád běžet?', a: 'Ano, dokud přes něj zařízení chodí na internet. Když počítač vypnete nebo když usne, zařízení s nastavenou proxy se na internet nedostanou, dokud proxy v jejich nastavení sítě nevypnete. Okno aplikace ale otevřené být nemusí.' },
       { id: 'devices', q: 'Funguje to s Androidem, iPhonem a televizí?', a: 'HomeProxy samotný běží na počítači s Windows nebo Ubuntu. Připojit se může každé zařízení, ve kterém jde nastavit proxy: telefony a tablety s Androidem, iPhony a iPady (v nastavení Wi‑Fi), počítače a televize s Android TV nebo Google TV. Průvodce v aplikaci je nejpodrobnější pro Android a počítače. Na televizi pomůže hlavně blokování reklam. Některé televize a aplikace nastavení proxy nenabízejí nebo ho ignorují.' },
       { id: 'savings', q: 'Kolik dat ušetřím?', a: 'Záleží na tom, co doma děláte. Nejvíc pomáhá opakované stahování stejných veřejných souborů a obrázků; filmy a streamované video se nešetří. Na většině dnešních webů, které jsou šifrované, se šetří až se zapnutou kontrolou HTTPS. Kolik HomeProxy opravdu ušetřil, uvidíte na hlavní obrazovce – číslo je naměřené, ne odhadnuté.' },
-      { id: 'privacy', q: 'Co HomeProxy o mně odesílá?', a: 'Nic. HomeProxy nemá účet, cloud ani telemetrii a přehled provozu zůstává na vašem počítači. Jedinou výjimkou je volba, kterou musíte zapnout sami: šifrované DNS přes Cloudflare. Ani tento web nic neměří; jediná cookie si pamatuje zvolený jazyk.' },
+      { id: 'privacy', q: 'Co HomeProxy o mně odesílá?', a: 'Nám nic. HomeProxy nemá telemetrii, účet ani cloudovou službu a přehled provozu zůstává na vašem počítači. Adresy webů překládá DNS vašeho systému, pokud si v Nastavení nezvolíte šifrované DNS od Cloudflare. Volitelný DNS filtr pro místní síť je ve výchozím stavu vypnutý; zapnutý posílá dotazy nešifrovaně na nastavený server, ve výchozím stavu `1.1.1.1:53` (Cloudflare). Ani tento web nic neměří; jediná cookie si pamatuje zvolený jazyk.' },
     ],
   },
   support: {

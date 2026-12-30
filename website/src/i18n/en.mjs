@@ -29,6 +29,7 @@ export default {
     ctaLabel: 'Download HomeProxy',
     mobileNote: 'HomeProxy goes on a computer. Your phone then connects to it over your home Wi‑Fi.',
     mobileLink: 'How to install it on a computer',
+    version: 'Version {version}',
     windows: 'Download for Windows',
     ubuntu: 'Download for Ubuntu',
     recommended: 'for this computer',
@@ -37,7 +38,8 @@ export default {
     noteUbuntu: 'For Ubuntu 22.04 or later (amd64).',
     noteLinux: 'The package is built for Ubuntu 22.04 or later (amd64).',
     noteMac: 'There is no macOS version yet. Install HomeProxy on a Windows or Ubuntu computer instead.',
-    source: 'Source on GitHub',
+    source: 'Source code on GitHub',
+    openSource: 'HomeProxy is open source, so you can read all of its code.',
     diagramLabel: 'Diagram: a phone, a laptop and a TV reach the internet through a computer running HomeProxy, which stops ads on the way.',
     diagram: {
       tv: 'TV',
@@ -58,7 +60,7 @@ export default {
       { icon: 'ads', tone: 'mint', title: 'Fewer ads, no extra apps', text: 'Blocking covers every device that connects through HomeProxy. There is nothing to install on phones or TVs.' },
     ],
     edgeTitle: 'What sets it apart',
-    edge: ['No app on phones or TVs', 'No account, no cloud, no telemetry', 'Savings measured, not estimated', 'HTTPS inspection only if you switch it on'],
+    edge: ['No app on phones or TVs', 'No account, no cloud, no telemetry', 'Savings measured, not estimated', 'No certificate on your devices; HTTPS inspection is optional'],
   },
   features: {
     kicker: 'Features',
@@ -81,7 +83,7 @@ export default {
           { icon: 'traffic', tone: 'ink', title: 'Traffic overview', text: 'Who is connected, how much they sent and received, and what is happening right now. Page addresses, cookies and passwords are not recorded.' },
           { icon: 'devices', tone: 'ink', title: 'Limits and blocked devices', text: 'Slow a device down, give it a daily or monthly quota and time rules, or block it completely. A block stays in place after a restart.' },
           { icon: 'key', tone: 'ink', title: 'Sign-in required', text: 'Other devices sign in with a name and access key, so not everyone who joins your Wi‑Fi can use the proxy.' },
-          { icon: 'lock', tone: 'ink', title: 'HTTPS inspection only if you want it', text: 'By default, encrypted traffic passes through a tunnel HomeProxy can’t see into. Savings on HTTPS sites are opt-in, and only on devices you choose that have the HomeProxy certificate.' },
+          { icon: 'lock', tone: 'ink', title: 'HTTPS inspection only if you want it', text: 'By default, encrypted traffic passes through a tunnel HomeProxy can’t see into. Savings on HTTPS sites are opt-in, for just the devices you choose. Only those then need the HomeProxy certificate.' },
         ],
       },
       {
@@ -89,7 +91,7 @@ export default {
         items: [
           { icon: 'power', tone: 'ink', title: 'Keeps running when you close it', text: 'The proxy keeps working after you close the app window. On Ubuntu it runs as a system service, on Windows from the notification area.' },
           { icon: 'heal', tone: 'ink', title: 'Diagnostics and recovery', text: 'HomeProxy keeps an eye on the proxy and restarts it if something goes wrong. No terminal, no reboot.' },
-          { icon: 'qr', tone: 'ink', title: 'Guided setup', text: 'Walks you through connecting a phone, computer or TV step by step. There’s no certificate to install on them.' },
+          { icon: 'qr', tone: 'ink', title: 'Guided setup', text: 'Walks you through connecting a phone, computer or TV step by step. By default there’s no certificate to install on them.' },
           { icon: 'offline', tone: 'ink', title: 'Ready for outages', text: 'Download chosen public files ahead of time and keep using them when the internet is down.' },
         ],
       },
@@ -105,7 +107,7 @@ export default {
     next: 'Next screenshot',
     items: [
       { id: 'home', title: 'Home', text: 'The big number at the top shows how much HomeProxy has saved. Below it: ads, images, cache and the address you enter on your devices.', alt: 'HomeProxy home screen: data saved, number of blocked ad servers, savings from images and cache, and the address for devices.' },
-      { id: 'guide', title: 'Connecting devices', text: 'A normal connection needs no certificate. Only if you turn on HTTPS inspection does a phone fetch one, by scanning a QR code straight from HomeProxy on your home network.', alt: 'HomeProxy guide with the computer’s address and optional certificate steps with a QR code.' },
+      { id: 'guide', title: 'Connecting devices', text: 'The guide sets up access for other devices, with no certificate needed. It shows the steps for downloading one with a QR code only if you turn on HTTPS inspection.', alt: 'HomeProxy guide: the mode without HTTPS inspection or a certificate, a “No certificate is needed” note and sign-in for other devices.' },
       { id: 'settings', title: 'Connection and savings', text: 'Pick this computer’s address, let other devices in and choose how HomeProxy should save data.', alt: 'HomeProxy settings: allowing other devices, choosing the home network address and service ports.' },
       { id: 'devices', title: 'Device profiles', text: 'Give each device its own sign-in, speed limit, daily or monthly quota and time rules.', alt: 'HomeProxy profile for a device called Phone, with sign-in details, speed limits and a monthly quota.' },
     ],
@@ -123,7 +125,7 @@ export default {
   download: {
     kicker: 'Download',
     title: 'Get HomeProxy for free',
-    lead: 'No account, no subscription, no ads. The links always point to the latest release.',
+    lead: 'No account, no subscription, no ads. The current version is {version}.',
     recommended: 'Recommended for this computer',
     stepsLabel: 'Installation',
     windows: {
@@ -131,8 +133,8 @@ export default {
       req: 'Windows 10 and 11, 64‑bit',
       button: 'Download for Windows',
       steps: [
-        'Run the installer and allow it to make changes to your device.',
-        'If Windows says “Windows protected your PC”, click **More info**, then **Run anyway**. [Why Windows does this](#faq-windows)',
+        'Run the installer. It isn’t digitally signed, so Windows warns about an unknown publisher: click **More info**, then **Run anyway**. [More about the warning](#faq-windows)',
+        'Allow it to make changes to your device and finish the installation.',
         'From then on HomeProxy starts when you sign in. Hide the window and it keeps running in the notification area.',
       ],
     },
@@ -147,22 +149,34 @@ export default {
       ],
     },
     verifyTitle: 'How to verify the download',
-    verifyText: 'SHA‑256 checksums for every file are on the release page. Calculate the checksum of your download and compare it with the published one.',
+    verifyText: 'Calculate the SHA‑256 checksum of your download and compare it with the value below the command. Upper or lower case doesn’t matter.',
     verifyWindows: 'Windows (PowerShell)',
     verifyUbuntu: 'Ubuntu (terminal)',
     allFiles: 'All files and checksums on GitHub',
+    news: {
+      title: 'What’s new in version {version}',
+      items: [
+        '**No certificate needed.** By default you don’t install one on any phone, TV or computer.',
+        '**HTTPS inspection per device.** Turn it on only where you want it. Other devices use an encrypted tunnel.',
+        '**Off stays off.** The proxy stops even if the settings can’t be saved at that moment.',
+        '**Fewer dropped connections.** Signed-in devices reconnect after a restart without entering the key again.',
+        '**Limits apply with the household key too.** A device assigned to a profile by IP address now follows its rules even when it signs in with the shared key.',
+      ],
+      update: 'Updating? Your saved settings are kept, and HTTPS inspection that is already on stays on for all devices until you choose otherwise. If the Windows installer offers to uninstall the current version, choose **Do not uninstall**. [Full list of changes]({changelog})',
+    },
   },
   faq: {
     title: 'Questions',
     items: [
       { id: 'free', q: 'Is HomeProxy really free?', a: 'Yes. Downloading and using it is free – no subscription, no ads, no account.', donate: 'If it helps you, you can [support further development](#support).' },
-      { id: 'open-source', q: 'Is it open source?', a: 'Yes. All of the source code is public on [GitHub]({repo}) licensed under the {license}. You can read it, build it yourself or report a bug.' },
+      { id: 'open-source', q: 'Is it open source?', a: 'Yes. All of the source code is public on [GitHub]({repo}) under the {license} license. You can read it, build it yourself or report a bug.' },
       { id: 'https', q: 'Is it safe? What about HTTPS and banking?', a: 'By default, encrypted (HTTPS) traffic passes through a tunnel HomeProxy can’t see into – it only lets the connection through, or stops it if it’s headed for an ad server. HTTPS inspection, which enables savings on encrypted sites too, has to be switched on explicitly for the devices you choose, and each of them has to trust the HomeProxy certificate. Even then, chat apps, calls and YouTube stay in the tunnel, and you can add your bank or any other site as an exception. Signed-in pages and cookies are never stored. The proxy itself is protected by a name and key.' },
-      { id: 'windows', q: 'Why does Windows show a warning?', a: 'The installer isn’t signed with a publisher certificate yet, so SmartScreen doesn’t recognize it and warns about an unknown publisher. To make sure nobody has tampered with the file, compare its [checksum](#verify) with the one on the release page, then choose **More info** → **Run anyway**.' },
+      { id: 'certificate', q: 'Do I have to install a certificate on my phone or TV?', a: 'No. By default HomeProxy needs no certificate on a phone, a TV or a computer. Only devices you turn on HTTPS inspection for need one. You can turn it on for a single laptop, say, and leave every other device as it is.' },
+      { id: 'windows', q: 'Why does Windows show a warning?', a: 'The installer isn’t digitally signed, so SmartScreen doesn’t recognize it and warns about an unknown publisher. To make sure nobody has tampered with the file, compare its [checksum](#verify), then choose **More info** → **Run anyway**.' },
       { id: 'awake', q: 'Does the computer have to stay on?', a: 'Yes, for as long as devices use it to get online. If the computer is switched off or goes to sleep, devices set to use the proxy lose internet access until you turn the proxy off in their network settings. The app window itself doesn’t need to stay open.' },
       { id: 'devices', q: 'Does it work with Android, iPhone and TVs?', a: 'HomeProxy itself runs on a Windows or Ubuntu computer. Any device that lets you set a proxy can connect to it: Android phones and tablets, iPhones and iPads (in Wi‑Fi settings), computers, and Android TV or Google TV. The in-app guide goes into most detail for Android and computers. On a TV, ad blocking is what helps most. Some TVs and apps don’t offer proxy settings or ignore them.' },
       { id: 'savings', q: 'How much data will I save?', a: 'It depends on what your household does. Repeated downloads of the same public files and images help most; films and streaming video aren’t reduced. Most sites today are encrypted, so savings there need HTTPS inspection switched on. The home screen shows what HomeProxy has actually saved – measured, not estimated.' },
-      { id: 'privacy', q: 'What does HomeProxy send about me?', a: 'Nothing. HomeProxy has no account, no cloud and no telemetry, and the traffic overview stays on your computer. The one exception is an option you have to turn on yourself: encrypted DNS via Cloudflare. This website doesn’t track you either; its only cookie remembers your language.' },
+      { id: 'privacy', q: 'What does HomeProxy send about me?', a: 'It sends us nothing. HomeProxy has no telemetry, account or cloud service, and the traffic overview stays on your computer. Site addresses are looked up through your system DNS unless you choose encrypted DNS from Cloudflare in Settings. The optional DNS filter for the local network is off by default; when on, it sends queries unencrypted to the server set there, `1.1.1.1:53` (Cloudflare) by default. This website doesn’t track you either; its only cookie remembers your language.' },
     ],
   },
   support: {

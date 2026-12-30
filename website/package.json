@@ -7,10 +7,12 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:production": "node scripts/build.mjs --production",
-    "check": "node --check scripts/build.mjs && node --test scripts/*.test.mjs",
+    "check": "node --check scripts/build.mjs && node --check scripts/release.mjs && node --test scripts/*.test.mjs",
     "images": "node scripts/images.mjs",
     "og": "node scripts/og.mjs",
-    "preview": "node scripts/preview.mjs"
+    "preview": "node scripts/preview.mjs",
+    "release:fill": "node scripts/release.mjs fill",
+    "release:check": "node scripts/release.mjs check"
   },
   "devDependencies": {
     "sharp": "0.34.5"

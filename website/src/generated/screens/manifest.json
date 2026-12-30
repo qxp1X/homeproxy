@@ -43,7 +43,7 @@
       }
     },
     "cs-guide": {
-      "sha256": "137e28846645d54e6358d51e8279aaf7c7da6e26a68e94c68d3333888eecc0cd",
+      "sha256": "354027aaccb12bd4e75d6393fad742fd2b9322850b908095ef91bdf0454b24c5",
       "width": 2360,
       "height": 1520,
       "placeholder": false,
@@ -115,7 +115,7 @@
       }
     },
     "en-guide": {
-      "sha256": "8d78726fa225ae43f502c8a1c4976eef853f9721c7a91aefc44d240a2b6072a8",
+      "sha256": "c7a2f1b078e1542da11655655a0f44407dd4b8e1f056459902ab207783b8ae0e",
       "width": 2360,
       "height": 1520,
       "placeholder": false,

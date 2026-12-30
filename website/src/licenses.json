@@ -1,0 +1,4 @@
+{
+  "Apache-2.0": { "label": { "cs": "Apache 2.0", "en": "Apache 2.0" }, "marker": "Apache License" },
+  "GPL-3.0-or-later": { "label": { "cs": "GNU GPL 3.0 nebo novější", "en": "GNU GPL 3.0 or later" }, "marker": "GNU GENERAL PUBLIC LICENSE" }
+}

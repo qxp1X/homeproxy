@@ -1,0 +1,7 @@
+{
+  "version": "1.4.0",
+  "files": {
+    "windows": { "name": "HomeProxy-Setup-x64.exe", "bytes": 2923387, "sha256": "8c3bdca05c8a8273cf56834b99147aac18a9e9a1400b6a4de14a991555d349c9" },
+    "ubuntu": { "name": "HomeProxy-Ubuntu-amd64.tar.gz", "bytes": 4201976, "sha256": "9152bfd0ab1236a0443161373bf4fea225e81964b6b3463891d6717dee0be6b4" }
+  }
+}

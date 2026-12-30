@@ -656,17 +656,27 @@ main:focus {
   line-height: 1.6;
 }
 
-.hero-source a {
-  display: inline-flex;
+.hero-source {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
-  min-height: 2.75rem;
-  color: var(--ink-2);
-  font-size: 0.9375rem;
+  gap: 0.75rem 1rem;
+  max-width: 34rem;
+  margin-top: 0.75rem;
 }
 
-.hero-source a:hover {
-  color: var(--ink);
+.hero-source p {
+  flex: 1 1 15rem;
+  color: var(--ink-2);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+
+.btn-source {
+  --btn-bg: transparent;
+  min-height: 2.75rem;
+  padding: 0.5rem 1rem;
+  font-size: 0.9375rem;
 }
 
 .hero-art {
@@ -1386,6 +1396,10 @@ main:focus {
   overflow-wrap: anywhere;
 }
 
+.dl-file span {
+  display: block;
+}
+
 .dl-steps {
   display: grid;
   gap: 0.875rem;
@@ -1503,6 +1517,62 @@ details[open] > summary .chevron {
   padding: 0.625rem 0.75rem;
   overflow-x: auto;
   white-space: pre;
+}
+
+.verify .checksum code {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.news {
+  margin-top: 1.5rem;
+  padding: clamp(1.25rem, 3.5vw, 2rem);
+  border: 1px solid var(--line);
+  border-radius: var(--r-3);
+}
+
+.news h3 {
+  font-size: 1.375rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+}
+
+.news-list {
+  display: grid;
+  gap: 0.875rem 2.5rem;
+  margin-top: 1.25rem;
+}
+
+@media (min-width: 52rem) {
+  .news-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.news-list li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.75rem;
+  color: var(--ink-2);
+  font-size: 0.9375rem;
+}
+
+.news-list .icon {
+  margin-top: 0.125rem;
+  color: var(--mint);
+}
+
+.news-list strong {
+  color: var(--ink);
+}
+
+.news-update {
+  margin-top: 1.25rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line);
+  color: var(--ink-2);
+  font-size: 0.9375rem;
 }
 
 .all-files a {

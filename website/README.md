@@ -9,7 +9,9 @@ Inter subset. Served by unprivileged nginx with a strict CSP.
 
 | Path | Purpose |
 |---|---|
-| `site.json` | Single config: URLs, downloads, author, license, donate buttons |
+| `site.json` | Site config: URLs, author, license id, donate buttons |
+| `src/release.json` | The published version: file names, sizes, SHA-256. All links and numbers come from it |
+| `src/licenses.json` | Label and `LICENSE` marker for each license id `site.json` may name |
 | `src/page.mjs`, `src/icons.mjs` | Template, icon sprite, hero diagram |
 | `src/i18n/cs.mjs`, `src/i18n/en.mjs` | Copy; same shape is enforced by the build |
 | `src/styles.css`, `src/site.js` | Stylesheet and progressive enhancement |
@@ -57,12 +59,26 @@ uv run scripts/subset-fonts.py <@fontsource-variable/inter 5.3.0>/files   # only
 
 - `donate.enabled` is `true` and `donate.url` is `null` (a dashed placeholder box is shown in preview).
   Set the URL, or set `"enabled": false` to drop the section and the FAQ mention.
-- `license.name` / `license.url` are `null` — the page says the project is open source.
+- `src/release.json` has no size or checksum yet.
+- `license` is `null` — the page says the project is open source.
 - any screenshot is still a generated placeholder.
 
 Extra donate buttons (`donate.more`, e.g. GitHub Sponsors, Ko-fi) appear once their `url`
 is set; `locales` limits them to `cs` and/or `en`. `donate.czechQr` (CZ page only) shows a
 QR payment image from `image` with the `account` number; it needs both.
+
+## New app version
+
+Download links are pinned to one version, so the size and checksum on the page always
+belong to the file behind the button.
+
+1. Set `version` in `src/release.json`, update `download.news` in both dictionaries.
+2. After the GitHub release is published: `npm run release:fill`. It takes the sizes and
+   checksums from the released files. Commit the result.
+3. `npm run release:check` downloads both files again,
+   compares them with the page and checks every GitHub link and the `LICENSE`. Deploy only when it passes.
+
+The license shown on the page is one line in `site.json`, for example `"license": "Apache-2.0"`.
 
 ## Language routing
 
@@ -92,13 +108,13 @@ analytics), `nosniff`, `DENY` framing, referrer and permissions policy. Hashed a
 `/assets/` are `immutable` for a year; HTML revalidates. `X-Robots-Tag` is `index, follow`
 only for `homeproxy.thetasigma.io`; every other host (previews, IPs) gets `noindex`.
 
-## Deploying on Coolify (not done yet)
+## Deploying on Coolify
 
 1. New resource → the HomeProxy GitHub repository → build pack **Dockerfile**,
    base directory **`website/`**, Dockerfile `Dockerfile`, exposed port **8080**.
 2. Domain **https://homeproxy.thetasigma.io**; health check path `/healthz`.
 3. Optional build arg `SOURCE_COMMIT` = the deployed commit SHA.
-4. Production builds fail until donate (or `"enabled": false`) and license are set in `site.json`.
+4. Production builds fail until the placeholders above are resolved.
 
 DNS (Cloudflare zone `thetasigma.io`): one record `homeproxy` pointing to the Coolify host
 (`A` to the server IP or `CNAME` to its hostname, as the existing thetasigma.io records do),

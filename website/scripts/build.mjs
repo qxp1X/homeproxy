@@ -7,6 +7,7 @@ import { mkdir, readFile, rm, writeFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync, constants } from 'node:zlib';
+import { resolveLicense, resolveRelease } from './lib/release.mjs';
 import { czechNbsp, safeHref } from './lib/render.mjs';
 
 const JS_BUDGET = 5 * 1024;
@@ -54,9 +55,10 @@ export function checkHtml(page, name) {
     for (const id of ref.split(/\s+/)) if (!seen.has(id)) problems.push(`${name}: aria-labelledby missing #${id}`);
   }
   if (/\{\{|\}\}/.test(page)) problems.push(`${name}: unresolved template braces`);
-  if (/\{(?:license|repo|account)\}/.test(page)) problems.push(`${name}: unresolved copy variable`);
+  if (/\{(?:license|repo|account|version|changelog)\}/.test(page)) problems.push(`${name}: unresolved copy variable`);
   if (/\sstyle=/i.test(page) || /<style[\s>]/i.test(page)) problems.push(`${name}: inline style (blocked by CSP)`);
-  for (const [tag] of page.matchAll(/<script\b[^>]*>/gi)) if (!/\ssrc="/.test(tag)) problems.push(`${name}: inline script (blocked by CSP)`);
+  // JSON-LD is a data block: browsers never run it, so script-src does not apply.
+  for (const [tag] of page.matchAll(/<script\b[^>]*>/gi)) if (!/\ssrc="/.test(tag) && tag !== '<script type="application/ld+json">') problems.push(`${name}: inline script (blocked by CSP)`);
   for (const [tag] of page.matchAll(/<img\b[^>]*>/gi)) {
     if (!/\salt="/.test(tag)) problems.push(`${name}: img without alt`);
     if (!/\swidth="\d+"/.test(tag) || !/\sheight="\d+"/.test(tag)) problems.push(`${name}: img without width/height`);
@@ -76,8 +78,6 @@ async function loadDicts(root, locales) {
 
 function validateSite(site) {
   for (const key of ['siteUrl', 'repo', 'releases', 'issues']) safeHref(site[key]);
-  safeHref(site.downloads.windows.url);
-  safeHref(site.downloads.ubuntu.url);
   safeHref(site.author.url);
   if (new URL(site.siteUrl).pathname !== '/' || site.siteUrl.endsWith('/')) throw new Error('siteUrl must be an origin without a trailing slash.');
   if (!site.locales.includes(site.defaultLocale)) throw new Error('defaultLocale must be one of locales.');
@@ -86,9 +86,12 @@ function validateSite(site) {
   for (const extra of site.donate.more ?? []) if (extra.url) safeHref(extra.url);
 }
 
-export async function build({ root, out, production = false, commit = 'unreleased', log = console.log, site: siteOverride }) {
+export async function build({ root, out, production = false, commit = 'unreleased', log = console.log, site: siteOverride, release: releaseOverride }) {
   if (!COMMIT_RE.test(commit)) throw new Error('SOURCE_COMMIT must be a full Git SHA or "unreleased".');
-  const site = siteOverride ?? JSON.parse(await readFile(path.join(root, 'site.json'), 'utf8'));
+  const json = async file => JSON.parse(await readFile(path.join(root, file), 'utf8'));
+  const site = { ...(siteOverride ?? (await json('site.json'))) };
+  site.license = resolveLicense(site.license, await json('src/licenses.json'), site.repo);
+  const release = resolveRelease(releaseOverride ?? (await json('src/release.json')), site.repo);
   validateSite(site);
   const dicts = await loadDicts(root, site.locales);
   const [first, ...rest] = site.locales;
@@ -103,6 +106,8 @@ export async function build({ root, out, production = false, commit = 'unrelease
   const unusedExtras = (site.donate.more ?? []).filter(extra => !extra.url).map(extra => extra.id);
   if (site.donate.enabled && unusedExtras.length) log(`info: optional donate buttons without URL are hidden: ${unusedExtras.join(', ')}`);
   if (!site.license.name || !site.license.url) placeholderIssue('license.name/url is null: the page says "open source" but shows a license placeholder. Set the project license.');
+
+  if (release.missing.length) placeholderIssue(`release.json has no size or checksum for ${release.missing.join(', ')}. Run after publishing: npm run release:fill`);
 
   // Screens: committed variants must match the current source PNGs.
   const manifest = JSON.parse(await readFile(path.join(root, 'src/generated/screens/manifest.json'), 'utf8'));
@@ -167,7 +172,7 @@ export async function build({ root, out, production = false, commit = 'unrelease
   const problems = [];
   const pages = {};
   for (const lang of site.locales) {
-    const rendered = renderPage({ t: dicts[lang], lang, site, assets, state, page: { dicts } });
+    const rendered = renderPage({ t: dicts[lang], lang, site, release, assets, state, page: { dicts } });
     const page = lang === 'cs' ? czechNbsp(rendered) : rendered;
     problems.push(...checkHtml(page, `/${lang}/`));
     await mkdir(path.join(out, lang), { recursive: true });
